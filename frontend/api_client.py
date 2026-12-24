@@ -1,0 +1,107 @@
+"""纯 HTTP 通信层（v0.5）：通过 httpx 调用 FastAPI 后端，零依赖 src/。"""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+import httpx
+
+DEFAULT_API_URL = "http://127.0.0.1:8000"
+
+
+class APIClientError(Exception):
+    """后端 API 调用统一异常（携带友好中文消息与 HTTP 状态码）。"""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+class LedgerGuardAPIClient:
+    """LedgerGuard REST API 客户端，支持注入自定义 BaseTransport 供离线测试。"""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        raw_url = base_url if base_url is not None else os.getenv("LEDGER_GUARD_API_URL", DEFAULT_API_URL)
+        self.base_url = raw_url.rstrip("/")
+        self._transport = transport
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        timeout: float = 15.0,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        url = f"{self.base_url}{path}"
+        try:
+            with httpx.Client(transport=self._transport, timeout=timeout) as client:
+                response = client.request(method, url, **kwargs)
+        except httpx.ConnectError as exc:
+            raise APIClientError(
+                f"无法连接后端服务（{self.base_url}）。请先在终端启动：uvicorn src.api:app --reload",
+                status_code=None,
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise APIClientError(
+                f"请求后端接口超时（{path}，超时 {timeout:.0f}s），请稍后重试。",
+                status_code=None,
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise APIClientError(f"网络通信异常：{exc}", status_code=None) from exc
+
+        if not response.is_success:
+            detail = self._extract_error_detail(response)
+            raise APIClientError(detail, status_code=response.status_code)
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise APIClientError(
+                f"后端返回了无法解析的非 JSON 响应（HTTP {response.status_code}）。",
+                status_code=response.status_code,
+            ) from exc
+
+        if not isinstance(data, dict):
+            raise APIClientError("后端响应格式不符合预期（需要 JSON 对象）。", status_code=response.status_code)
+        return data
+
+    @staticmethod
+    def _extract_error_detail(response: httpx.Response) -> str:
+        try:
+            payload = response.json()
+            if isinstance(payload, dict) and payload.get("detail"):
+                return str(payload["detail"])
+        except ValueError:
+            pass
+        return f"请求失败（HTTP {response.status_code}）"
+
+    def check_health(self) -> dict[str, Any]:
+        """检查后端服务健康状态（超时 3 秒）。"""
+        return self._request("GET", "/health", timeout=3.0)
+
+    def upload_audit_csv(self, filename: str, file_bytes: bytes) -> dict[str, Any]:
+        """上传报销流水 CSV 并触发清洗、审计与入库。"""
+        return self._request(
+            "POST",
+            "/api/v1/audit/upload",
+            timeout=30.0,
+            files={"file": (filename, file_bytes, "text/csv")},
+        )
+
+    def get_batch_summary(self, batch_id: int) -> dict[str, Any]:
+        """查询指定批次的各部门费用汇总。"""
+        return self._request("GET", f"/api/v1/batches/{int(batch_id)}/summary", timeout=10.0)
+
+    def get_batch_alerts(self, batch_id: int) -> dict[str, Any]:
+        """查询指定批次的全部审计告警。"""
+        return self._request("GET", f"/api/v1/batches/{int(batch_id)}/alerts", timeout=10.0)
+
+    def generate_batch_report(self, batch_id: int) -> dict[str, Any]:
+        """调用大模型生成可溯源中文 Markdown 风险简报（超时 45 秒）。"""
+        return self._request("POST", f"/api/v1/batches/{int(batch_id)}/report", timeout=45.0)

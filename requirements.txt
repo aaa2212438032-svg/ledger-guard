@@ -6,3 +6,5 @@ python-multipart==0.0.37
 httpx==0.29.0
 openai==3.76.1
 python-dotenv==1.2.4
+streamlit==1.69.0
+plotly==7.3.0
