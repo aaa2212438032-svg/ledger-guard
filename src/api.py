@@ -15,6 +15,13 @@ from typing import Any
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 
 from src.cleaner import load_and_clean_csv
+from src.llm_client import (
+    LLMClient,
+    LLMConfigError,
+    LLMServiceError,
+    OpenAICompatibleLLMClient,
+)
+from src.reporter import generate_batch_report
 from src.rules import (
     detect_amount_outliers,
     detect_duplicate_claims,
@@ -23,14 +30,17 @@ from src.rules import (
 from src.schemas import (
     AlertItem,
     BatchAlertsResponse,
+    BatchReportResponse,
     BatchSummaryResponse,
     DepartmentSummaryItem,
     DirtyRecordItem,
+    EvidenceRef,
     HealthResponse,
     UploadAuditResponse,
 )
 from src.storage import (
     batch_exists,
+    get_batch,
     get_batch_alerts,
     get_department_summary,
     init_db,
@@ -60,6 +70,11 @@ app = FastAPI(
 def get_db_path() -> Path:
     """获取当前请求的 SQLite 数据库路径（测试时可通过 dependency_overrides 覆盖）。"""
     return DEFAULT_DB_PATH
+
+
+def get_llm_client() -> LLMClient:
+    """获取大模型客户端实例（测试时可通过 dependency_overrides 注入 FakeLLMClient）。"""
+    return OpenAICompatibleLLMClient()
 
 
 def _adapt_alerts_for_storage(
@@ -238,4 +253,46 @@ def read_batch_summary(
             )
             for row in rows
         ],
+    )
+
+
+@app.post(
+    "/api/v1/batches/{batch_id}/report",
+    response_model=BatchReportResponse,
+    tags=["风险简报"],
+)
+def create_batch_report(
+    batch_id: int,
+    db_path: Path = Depends(get_db_path),
+    llm_client: LLMClient = Depends(get_llm_client),
+) -> BatchReportResponse:
+    """为指定批次生成可溯源中文 Markdown 风险简报（先查库 404，再调模型）。"""
+    init_db(db_path)
+    batch_info = get_batch(db_path, batch_id)
+    if batch_info is None:
+        raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
+
+    summary = get_department_summary(db_path, batch_id)
+    alerts = get_batch_alerts(db_path, batch_id)
+
+    try:
+        report_data = generate_batch_report(
+            batch_info=batch_info,
+            summary=summary,
+            alerts=alerts,
+            llm_client=llm_client,
+        )
+    except LLMConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except LLMServiceError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return BatchReportResponse(
+        batch_id=report_data["batch_id"],
+        source_file=report_data["source_file"],
+        model=report_data["model"],
+        alert_count=report_data["alert_count"],
+        report_markdown=report_data["report_markdown"],
+        evidence_refs=[EvidenceRef(**ref) for ref in report_data["evidence_refs"]],
+        generated_at=report_data["generated_at"],
     )

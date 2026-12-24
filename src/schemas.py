@@ -73,3 +73,24 @@ class BatchSummaryResponse(BaseModel):
 
     batch_id: int
     departments: list[DepartmentSummaryItem]
+
+
+class EvidenceRef(BaseModel):
+    """单条告警对应的确定性溯源证据引用。"""
+
+    rule_name: str
+    summary: str
+    voucher_ids: list[str]
+    row_numbers: list[int]
+
+
+class BatchReportResponse(BaseModel):
+    """大模型生成的批次风险简报响应（含不可篡改的溯源证据清单）。"""
+
+    batch_id: int
+    source_file: str
+    model: str
+    alert_count: int
+    report_markdown: str
+    evidence_refs: list[EvidenceRef]
+    generated_at: str

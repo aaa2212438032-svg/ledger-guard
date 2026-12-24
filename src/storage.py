@@ -244,3 +244,30 @@ def batch_exists(db_path: str | Path, batch_id: int) -> bool:
         return row is not None
     finally:
         conn.close()
+
+
+def get_batch(db_path: str | Path, batch_id: int) -> dict[str, Any] | None:
+    """只读辅助函数：按 batch_id 查询单条导入批次基础信息，不存在则返回 None。"""
+    conn = get_connection(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT id, source_file, imported_at, total_rows, clean_rows, dirty_rows
+            FROM import_batches
+            WHERE id = ?
+            LIMIT 1
+            """,
+            (batch_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": int(row["id"]),
+            "source_file": row["source_file"],
+            "imported_at": row["imported_at"],
+            "total_rows": int(row["total_rows"]),
+            "clean_rows": int(row["clean_rows"]),
+            "dirty_rows": int(row["dirty_rows"]),
+        }
+    finally:
+        conn.close()
