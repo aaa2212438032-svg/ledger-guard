@@ -1,5 +1,7 @@
 # LedgerGuard（账本守卫）
 
+[![CI](https://github.com/aaa2212438032-svg/ledger-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/aaa2212438032-svg/ledger-guard/actions/workflows/ci.yml)
+
 LedgerGuard 是一个用于排查企业费用流水与财报异常的轻量级审计辅助工具。
 
 ## 项目定位
