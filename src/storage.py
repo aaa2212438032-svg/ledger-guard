@@ -231,3 +231,16 @@ def get_batch_alerts(db_path: str | Path, batch_id: int) -> list[dict[str, Any]]
         ]
     finally:
         conn.close()
+
+
+def batch_exists(db_path: str | Path, batch_id: int) -> bool:
+    """只读辅助函数：检查指定 batch_id 是否存在于 import_batches 表。"""
+    conn = get_connection(db_path)
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM import_batches WHERE id = ? LIMIT 1",
+            (batch_id,),
+        ).fetchone()
+        return row is not None
+    finally:
+        conn.close()

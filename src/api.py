@@ -1,0 +1,241 @@
+"""LedgerGuard v0.3 FastAPI 后端 REST API 路由层。
+
+设计原则：
+- 保持路由层薄而清晰，清洗、审计规则与 SQLite 持久化全部复用 v0.1/v0.2 已有模块。
+- 数据库路径通过 `get_db_path()` 依赖注入，便于 pytest 使用 `tmp_path` 隔离测试。
+"""
+
+from __future__ import annotations
+
+import tempfile
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+
+from src.cleaner import load_and_clean_csv
+from src.rules import (
+    detect_amount_outliers,
+    detect_duplicate_claims,
+    detect_split_approvals,
+)
+from src.schemas import (
+    AlertItem,
+    BatchAlertsResponse,
+    BatchSummaryResponse,
+    DepartmentSummaryItem,
+    DirtyRecordItem,
+    HealthResponse,
+    UploadAuditResponse,
+)
+from src.storage import (
+    batch_exists,
+    get_batch_alerts,
+    get_department_summary,
+    init_db,
+    save_audit_run,
+)
+
+APP_VERSION = "0.3.0"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "ledger_guard.db"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """服务启动时幂等初始化默认 SQLite 数据库表结构。"""
+    init_db(DEFAULT_DB_PATH)
+    yield
+
+
+app = FastAPI(
+    title="LedgerGuard API",
+    version=APP_VERSION,
+    description="企业费用流水异常排查与审计留痕后端接口（v0.3）。",
+    lifespan=lifespan,
+)
+
+
+def get_db_path() -> Path:
+    """获取当前请求的 SQLite 数据库路径（测试时可通过 dependency_overrides 覆盖）。"""
+    return DEFAULT_DB_PATH
+
+
+def _adapt_alerts_for_storage(
+    duplicate_alerts: list[dict[str, Any]],
+    split_alerts: list[dict[str, Any]],
+    outlier_alerts: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """将 v0.1 规则函数输出的结构化告警适配为 storage.save_audit_run 所需格式。"""
+    storage_alerts: list[dict[str, Any]] = []
+
+    for alert in duplicate_alerts:
+        fp = alert["fingerprint"]
+        vouchers = "、".join(alert["voucher_ids"])
+        storage_alerts.append(
+            {
+                "rule_name": "duplicate_claims",
+                "summary": (
+                    f"{fp['expense_date']} {fp['vendor']} 金额 {fp['amount']:.2f} "
+                    f"重复 {alert['count']} 次（{vouchers}）"
+                ),
+                "details": alert,
+            }
+        )
+
+    for alert in split_alerts:
+        grp = alert["group"]
+        vouchers = "、".join(alert["voucher_ids"])
+        storage_alerts.append(
+            {
+                "rule_name": "split_approvals",
+                "summary": (
+                    f"{grp['expense_date']} {grp['department']} {grp['vendor']} "
+                    f"{alert['count']} 笔合计 {alert['total_amount']:.2f} >= {alert['threshold']:.2f}（{vouchers}）"
+                ),
+                "details": alert,
+            }
+        )
+
+    for alert in outlier_alerts:
+        storage_alerts.append(
+            {
+                "rule_name": "amount_outliers",
+                "summary": (
+                    f"{alert['voucher_id']} {alert['category']} 金额 {alert['amount']:.2f} "
+                    f"> 上边缘 {alert['upper_bound']:.2f}"
+                ),
+                "details": alert,
+            }
+        )
+
+    return storage_alerts
+
+
+@app.get("/health", response_model=HealthResponse, tags=["系统"])
+def health_check() -> HealthResponse:
+    """健康检查：返回服务状态与版本号。"""
+    return HealthResponse(status="ok", version=APP_VERSION)
+
+
+@app.post(
+    "/api/v1/audit/upload",
+    response_model=UploadAuditResponse,
+    tags=["审计排查"],
+)
+async def upload_and_audit_csv(
+    file: UploadFile = File(...),
+    db_path: Path = Depends(get_db_path),
+) -> UploadAuditResponse:
+    """上传报销流水 CSV，执行清洗、3 条审计规则排查并原子落库。"""
+    filename = file.filename or ""
+    if not filename.lower().endswith(".csv"):
+        raise HTTPException(status_code=400, detail="仅支持上传 .csv 格式的文件")
+
+    raw_bytes = await file.read()
+    if not raw_bytes or not raw_bytes.strip():
+        raise HTTPException(status_code=400, detail="上传的 CSV 文件内容为空")
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as tmp_file:
+            tmp_file.write(raw_bytes)
+            tmp_path = Path(tmp_file.name)
+
+        try:
+            clean_records, dirty_records = load_and_clean_csv(tmp_path)
+        except UnicodeDecodeError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="CSV 文件编码无法识别，请保存为 UTF-8 编码后重试",
+            ) from exc
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+    duplicate_alerts = detect_duplicate_claims(clean_records)
+    split_alerts = detect_split_approvals(clean_records)
+    outlier_alerts = detect_amount_outliers(clean_records)
+    storage_alerts = _adapt_alerts_for_storage(
+        duplicate_alerts, split_alerts, outlier_alerts
+    )
+
+    init_db(db_path)
+    batch_id = save_audit_run(
+        db_path=db_path,
+        source_file=filename,
+        clean_records=clean_records,
+        dirty_records=dirty_records,
+        alerts=storage_alerts,
+    )
+    saved_alerts = get_batch_alerts(db_path, batch_id)
+
+    return UploadAuditResponse(
+        batch_id=batch_id,
+        source_file=filename,
+        total_rows=len(clean_records) + len(dirty_records),
+        clean_rows=len(clean_records),
+        dirty_rows=len(dirty_records),
+        alert_count=len(saved_alerts),
+        dirty_records=[
+            DirtyRecordItem(
+                row_number=item["row_number"],
+                voucher_id=item["voucher_id"],
+                reasons=item["reasons"],
+            )
+            for item in dirty_records
+        ],
+        alerts=[AlertItem(**alert) for alert in saved_alerts],
+    )
+
+
+@app.get(
+    "/api/v1/batches/{batch_id}/alerts",
+    response_model=BatchAlertsResponse,
+    tags=["批次查询"],
+)
+def read_batch_alerts(
+    batch_id: int,
+    db_path: Path = Depends(get_db_path),
+) -> BatchAlertsResponse:
+    """按 batch_id 查询该批次全部落库告警。"""
+    init_db(db_path)
+    if not batch_exists(db_path, batch_id):
+        raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
+
+    alerts = get_batch_alerts(db_path, batch_id)
+    return BatchAlertsResponse(
+        batch_id=batch_id,
+        alert_count=len(alerts),
+        alerts=[AlertItem(**alert) for alert in alerts],
+    )
+
+
+@app.get(
+    "/api/v1/batches/{batch_id}/summary",
+    response_model=BatchSummaryResponse,
+    tags=["批次查询"],
+)
+def read_batch_summary(
+    batch_id: int,
+    db_path: Path = Depends(get_db_path),
+) -> BatchSummaryResponse:
+    """按 batch_id 查询该批次各部门费用 SQL 聚合汇总。"""
+    init_db(db_path)
+    if not batch_exists(db_path, batch_id):
+        raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
+
+    rows = get_department_summary(db_path, batch_id)
+    return BatchSummaryResponse(
+        batch_id=batch_id,
+        departments=[
+            DepartmentSummaryItem(
+                department=row["department"],
+                expense_count=row["expense_count"],
+                total_amount_cents=row["total_amount_cents"],
+                total_amount=f"{row['total_amount']:.2f}",
+            )
+            for row in rows
+        ],
+    )

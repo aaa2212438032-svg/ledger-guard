@@ -1,0 +1,75 @@
+"""FastAPI 响应数据契约（v0.3）：使用 Pydantic BaseModel。
+
+规范说明：
+- 所有返回给前端/调用方的金额字段统一使用精确字符串（如 "19.99"），严禁退回 float。
+- FastAPI 会基于这些模型自动生成 Swagger /docs 文档中的 Schemas。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+class HealthResponse(BaseModel):
+    """健康检查响应。"""
+
+    status: str = Field(..., examples=["ok"])
+    version: str = Field(..., examples=["0.3.0"])
+
+
+class DirtyRecordItem(BaseModel):
+    """清洗阶段拦截的单条脏数据明细。"""
+
+    row_number: int
+    voucher_id: str
+    reasons: list[str]
+
+
+class AlertItem(BaseModel):
+    """落库后的单条审计告警明细。"""
+
+    id: int
+    batch_id: int
+    rule_name: str
+    summary: str
+    details: dict[str, Any]
+    created_at: str
+
+
+class UploadAuditResponse(BaseModel):
+    """上传 CSV 并完成排查入库后的响应。"""
+
+    batch_id: int
+    source_file: str
+    total_rows: int
+    clean_rows: int
+    dirty_rows: int
+    alert_count: int
+    dirty_records: list[DirtyRecordItem]
+    alerts: list[AlertItem]
+
+
+class BatchAlertsResponse(BaseModel):
+    """按批次查询告警列表的响应。"""
+
+    batch_id: int
+    alert_count: int
+    alerts: list[AlertItem]
+
+
+class DepartmentSummaryItem(BaseModel):
+    """单个部门的费用聚合汇总（金额保持精确字符串与整数分）。"""
+
+    department: str
+    expense_count: int
+    total_amount_cents: int
+    total_amount: str = Field(..., description="精确到分的元金额字符串，例如 '70038.86'")
+
+
+class BatchSummaryResponse(BaseModel):
+    """按批次查询各部门费用汇总的响应。"""
+
+    batch_id: int
+    departments: list[DepartmentSummaryItem]
