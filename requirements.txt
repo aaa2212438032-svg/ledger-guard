@@ -1,0 +1,2 @@
+# LedgerGuard 外部依赖清单（核心业务代码仅使用 Python 标准库）
+pytest==9.2.0
