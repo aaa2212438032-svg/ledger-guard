@@ -1,9 +1,10 @@
-"""LedgerGuard v0.1.2 运行入口：脏数据隔离 + 3 条审计规则完整排查报告。"""
+"""LedgerGuard v0.2 运行入口：脏数据隔离 + 3 条审计规则 + SQLite 持久化与部门聚合。"""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Any
 
 # 把项目根目录加入模块搜索路径，确保直接运行脚本时能找到 src 包
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -16,8 +17,61 @@ from src.rules import (
     detect_duplicate_claims,
     detect_split_approvals,
 )
+from src.storage import get_department_summary, init_db, save_audit_run
 
 DEFAULT_CSV_PATH = PROJECT_ROOT / "data" / "sample_expenses.csv"
+DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "ledger_guard.db"
+
+
+def _adapt_alerts_for_storage(
+    duplicate_alerts: list[dict[str, Any]],
+    split_alerts: list[dict[str, Any]],
+    outlier_alerts: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """将 v0.1 规则函数返回的结构化告警适配为 storage.save_audit_run 所需格式。"""
+    storage_alerts: list[dict[str, Any]] = []
+
+    for alert in duplicate_alerts:
+        fp = alert["fingerprint"]
+        vouchers = "、".join(alert["voucher_ids"])
+        storage_alerts.append(
+            {
+                "rule_name": "duplicate_claims",
+                "summary": (
+                    f"{fp['expense_date']} {fp['vendor']} 金额 {fp['amount']:.2f} "
+                    f"重复 {alert['count']} 次（{vouchers}）"
+                ),
+                "details": alert,
+            }
+        )
+
+    for alert in split_alerts:
+        grp = alert["group"]
+        vouchers = "、".join(alert["voucher_ids"])
+        storage_alerts.append(
+            {
+                "rule_name": "split_approvals",
+                "summary": (
+                    f"{grp['expense_date']} {grp['department']} {grp['vendor']} "
+                    f"{alert['count']} 笔合计 {alert['total_amount']:.2f} >= {alert['threshold']:.2f}（{vouchers}）"
+                ),
+                "details": alert,
+            }
+        )
+
+    for alert in outlier_alerts:
+        storage_alerts.append(
+            {
+                "rule_name": "amount_outliers",
+                "summary": (
+                    f"{alert['voucher_id']} {alert['category']} 金额 {alert['amount']:.2f} "
+                    f"> 上边缘 {alert['upper_bound']:.2f}"
+                ),
+                "details": alert,
+            }
+        )
+
+    return storage_alerts
 
 
 def main() -> None:
@@ -29,7 +83,7 @@ def main() -> None:
     outlier_alerts = detect_amount_outliers(clean_records)
 
     print("=" * 76)
-    print("LedgerGuard v0.1.2 费用流水排查报告")
+    print("LedgerGuard v0.2 费用流水排查报告")
     print("=" * 76)
     print(f"扫描文件: {DEFAULT_CSV_PATH}")
     print(f"总记录数: {total_count} 条 | 合法记录: {len(clean_records)} 条 | 脏数据隔离: {len(dirty_records)} 条")
@@ -89,6 +143,29 @@ def main() -> None:
                 f"金额: {item['amount']:.2f} > 上边缘 {item['upper_bound']:.2f} "
                 f"(Q1={item['q1']:.2f}, Q3={item['q3']:.2f}, IQR={item['iqr']:.2f})"
             )
+
+    # 持久化落库到 SQLite 并执行 SQL 聚合查询
+    init_db(DEFAULT_DB_PATH)
+    storage_alerts = _adapt_alerts_for_storage(duplicate_alerts, split_alerts, outlier_alerts)
+    batch_id = save_audit_run(
+        db_path=DEFAULT_DB_PATH,
+        source_file=str(DEFAULT_CSV_PATH),
+        clean_records=clean_records,
+        dirty_records=dirty_records,
+        alerts=storage_alerts,
+    )
+    dept_summary = get_department_summary(DEFAULT_DB_PATH, batch_id)
+
+    print("\n--- 五、SQLite 持久化结果 ---")
+    print(f"数据库文件: {DEFAULT_DB_PATH}")
+    print(f"本次入库批次号 batch_id: {batch_id}（已写入 {len(clean_records)} 条流水、{len(storage_alerts)} 条告警）")
+
+    print("\n--- 六、各部门费用汇总（来自 SQLite SQL 聚合查询） ---")
+    for row in dept_summary:
+        print(
+            f"  - {row['department']:<6s} | 笔数: {row['expense_count']:>3d} 笔 | "
+            f"总金额: {row['total_amount']:.2f} 元"
+        )
 
     print("=" * 76)
 
