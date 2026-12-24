@@ -271,3 +271,36 @@ def get_batch(db_path: str | Path, batch_id: int) -> dict[str, Any] | None:
         }
     finally:
         conn.close()
+
+
+def get_batch_expenses(db_path: str | Path, batch_id: int) -> list[dict[str, Any]]:
+    """只读辅助函数：按 batch_id 查询该批次全部合法入库的原始流水明细（按原始行号升序）。"""
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT
+                row_number, voucher_id, expense_date, department,
+                category, vendor, amount_cents, note
+            FROM expenses
+            WHERE batch_id = ?
+            ORDER BY row_number ASC
+            """,
+            (batch_id,),
+        ).fetchall()
+        return [
+            {
+                "row_number": int(row["row_number"]),
+                "voucher_id": row["voucher_id"],
+                "expense_date": row["expense_date"],
+                "department": row["department"],
+                "category": row["category"],
+                "vendor": row["vendor"],
+                "amount_cents": int(row["amount_cents"]),
+                "amount": cents_to_yuan(int(row["amount_cents"])),
+                "note": row["note"],
+            }
+            for row in rows
+        ]
+    finally:
+        conn.close()

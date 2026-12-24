@@ -102,6 +102,10 @@ class LedgerGuardAPIClient:
         """查询指定批次的全部审计告警。"""
         return self._request("GET", f"/api/v1/batches/{int(batch_id)}/alerts", timeout=10.0)
 
+    def get_batch_expenses(self, batch_id: int) -> dict[str, Any]:
+        """查询指定批次全部合法入库的原始流水明细。"""
+        return self._request("GET", f"/api/v1/batches/{int(batch_id)}/expenses", timeout=10.0)
+
     def generate_batch_report(self, batch_id: int) -> dict[str, Any]:
         """调用大模型生成可溯源中文 Markdown 风险简报（超时 45 秒）。"""
         return self._request("POST", f"/api/v1/batches/{int(batch_id)}/report", timeout=45.0)

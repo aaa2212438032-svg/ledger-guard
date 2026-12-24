@@ -94,3 +94,25 @@ class BatchReportResponse(BaseModel):
     report_markdown: str
     evidence_refs: list[EvidenceRef]
     generated_at: str
+
+
+class ExpenseRecordItem(BaseModel):
+    """单条合法入库的原始费用流水记录。"""
+
+    row_number: int
+    voucher_id: str
+    expense_date: str
+    department: str
+    category: str
+    vendor: str
+    amount_cents: int
+    amount: str = Field(..., description="精确到分的元金额字符串")
+    note: str
+
+
+class BatchExpensesResponse(BaseModel):
+    """按批次查询原始合法流水明细的响应。"""
+
+    batch_id: int
+    expense_count: int
+    expenses: list[ExpenseRecordItem]

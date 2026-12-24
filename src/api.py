@@ -30,11 +30,13 @@ from src.rules import (
 from src.schemas import (
     AlertItem,
     BatchAlertsResponse,
+    BatchExpensesResponse,
     BatchReportResponse,
     BatchSummaryResponse,
     DepartmentSummaryItem,
     DirtyRecordItem,
     EvidenceRef,
+    ExpenseRecordItem,
     HealthResponse,
     UploadAuditResponse,
 )
@@ -42,6 +44,7 @@ from src.storage import (
     batch_exists,
     get_batch,
     get_batch_alerts,
+    get_batch_expenses,
     get_department_summary,
     init_db,
     save_audit_run,
@@ -250,6 +253,41 @@ def read_batch_summary(
                 expense_count=row["expense_count"],
                 total_amount_cents=row["total_amount_cents"],
                 total_amount=f"{row['total_amount']:.2f}",
+            )
+            for row in rows
+        ],
+    )
+
+
+@app.get(
+    "/api/v1/batches/{batch_id}/expenses",
+    response_model=BatchExpensesResponse,
+    tags=["批次查询"],
+)
+def read_batch_expenses(
+    batch_id: int,
+    db_path: Path = Depends(get_db_path),
+) -> BatchExpensesResponse:
+    """按 batch_id 查询该批次全部合法入库的原始流水明细。"""
+    init_db(db_path)
+    if not batch_exists(db_path, batch_id):
+        raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
+
+    rows = get_batch_expenses(db_path, batch_id)
+    return BatchExpensesResponse(
+        batch_id=batch_id,
+        expense_count=len(rows),
+        expenses=[
+            ExpenseRecordItem(
+                row_number=row["row_number"],
+                voucher_id=row["voucher_id"],
+                expense_date=row["expense_date"],
+                department=row["department"],
+                category=row["category"],
+                vendor=row["vendor"],
+                amount_cents=row["amount_cents"],
+                amount=f"{row['amount']:.2f}",
+                note=row["note"],
             )
             for row in rows
         ],

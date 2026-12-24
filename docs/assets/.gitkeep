@@ -1,0 +1,4 @@
+# 静态演示资源目录
+
+请将录制的界面演示动图保存为本目录下的 `demo.gif`（即 `docs/assets/demo.gif`），
+`README.md` 中的 `![LedgerGuard Demo](docs/assets/demo.gif)` 即可自动显示。
