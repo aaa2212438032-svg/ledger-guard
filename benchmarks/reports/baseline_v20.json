@@ -1,0 +1,114 @@
+{
+  "version": "v2.0.0",
+  "seed": 42,
+  "dataset_stats": {
+    "total_expenses": 1020,
+    "total_bank_txs": 1001,
+    "audit_positive_vouchers": 59,
+    "audit_negative_vouchers": 961
+  },
+  "performance_ms": {
+    "rules_scan_ms": 7.0,
+    "reconciliation_ms": 10.57
+  },
+  "overall_audit_metrics": {
+    "tp": 43,
+    "fp": 17,
+    "fn": 16,
+    "tn": 944,
+    "precision": 0.7167,
+    "recall": 0.7288,
+    "f1": 0.7227,
+    "fpr": 0.0177
+  },
+  "rule_metrics": {
+    "duplicate_claims": {
+      "tp": 12,
+      "fp": 0,
+      "fn": 14,
+      "tn": 994,
+      "precision": 1.0,
+      "recall": 0.4615,
+      "f1": 0.6316,
+      "fpr": 0.0
+    },
+    "split_approvals": {
+      "tp": 10,
+      "fp": 9,
+      "fn": 7,
+      "tn": 994,
+      "precision": 0.5263,
+      "recall": 0.5882,
+      "f1": 0.5556,
+      "fpr": 0.009
+    },
+    "amount_outliers": {
+      "tp": 6,
+      "fp": 17,
+      "fn": 0,
+      "tn": 997,
+      "precision": 0.2609,
+      "recall": 1.0,
+      "f1": 0.4138,
+      "fpr": 0.0168
+    },
+    "timing_anomalies": {
+      "tp": 5,
+      "fp": 1,
+      "fn": 0,
+      "tn": 1014,
+      "precision": 0.8333,
+      "recall": 1.0,
+      "f1": 0.9091,
+      "fpr": 0.001
+    },
+    "keyword_red_flags": {
+      "tp": 5,
+      "fp": 0,
+      "fn": 0,
+      "tn": 1015,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "fpr": 0.0
+    }
+  },
+  "reconciliation_metrics": {
+    "tp": 19,
+    "fp": 38,
+    "fn": 0,
+    "tn": 978,
+    "precision": 0.3333,
+    "recall": 1.0,
+    "f1": 0.5,
+    "fpr": 0.0374
+  },
+  "blind_spot_diagnosis": {
+    "fuzzy_vendor_duplicate": {
+      "total_vouchers": 14,
+      "detected": 0,
+      "missed_fn": 14
+    },
+    "fuzzy_vendor_split": {
+      "total_vouchers": 8,
+      "detected": 1,
+      "missed_fn": 7
+    },
+    "skewed_normal_outliers": {
+      "total_vouchers": 9,
+      "false_positive_fp": 9
+    },
+    "small_sample_category_outliers": {
+      "total_vouchers": 5,
+      "false_positive_fp": 1
+    },
+    "consolidated_payment_false_diffs": {
+      "total_consolidated_expenses": 24,
+      "false_diff_items_fp": 34
+    },
+    "bank_fee_false_mismatches": {
+      "total_fee_vouchers": 4,
+      "false_mismatch_items_fp": 4
+    }
+  }
+}

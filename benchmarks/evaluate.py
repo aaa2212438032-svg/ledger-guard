@@ -1,0 +1,349 @@
+"""LedgerGuard v2.0 基线精准度评测与盲区诊断报告生成器（v3.1）。
+
+运行方式：
+    python -m benchmarks.evaluate
+
+输出：
+- 终端打印结构化评测汇总表与 4 大盲区诊断表；
+- 落盘基准底片：benchmarks/reports/baseline_v20.json 与 benchmarks/reports/baseline_v20.md。
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from benchmarks.dataset_builder import build_benchmark_dataset
+from src.reconciler import reconcile_ledger_and_bank
+from src.rules import (
+    detect_amount_outliers,
+    detect_duplicate_claims,
+    detect_keyword_red_flags,
+    detect_split_approvals,
+    detect_timing_anomalies,
+)
+
+# 属于单表审计正样本（真实舞弊/异常）的凭证标签集合
+AUDIT_POSITIVE_LABELS: set[str] = {
+    "exact_duplicate",
+    "fuzzy_vendor_duplicate",
+    "split_approval",
+    "fuzzy_vendor_split",
+    "true_outlier",
+    "timing_anomaly",
+    "keyword_red_flag",
+}
+
+# 属于银企对账真实差异的标签集合
+RECON_POSITIVE_LABELS: set[str] = {
+    "true_book_only",
+    "true_bank_only",
+    "true_amount_mismatch",
+}
+
+REPORTS_DIR = Path(__file__).resolve().parent / "reports"
+
+
+def compute_binary_metrics(tp: int, fp: int, fn: int, tn: int) -> dict[str, Any]:
+    """根据混淆矩阵计算 Precision / Recall / F1 / FPR（均保留 4 位小数）。"""
+    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+    fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
+    return {
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "tn": tn,
+        "precision": round(precision, 4),
+        "recall": round(recall, 4),
+        "f1": round(f1, 4),
+        "fpr": round(fpr, 4),
+    }
+
+
+def _evaluate_voucher_set(
+    all_vids: set[str],
+    true_pos_vids: set[str],
+    pred_pos_vids: set[str],
+) -> dict[str, Any]:
+    tp = len(true_pos_vids & pred_pos_vids)
+    fp = len(pred_pos_vids - true_pos_vids)
+    fn = len(true_pos_vids - pred_pos_vids)
+    tn = len((all_vids - true_pos_vids) - pred_pos_vids)
+    return compute_binary_metrics(tp, fp, fn, tn)
+
+
+def evaluate_v20_baseline(seed: int = 42) -> dict[str, Any]:
+    """在内存中使用当前 v2.0 规则与对账引擎运行全量基准评测，返回完整结构化报告。"""
+    dataset = build_benchmark_dataset(seed=seed)
+    expenses = dataset["expenses"]
+    bank_txs = dataset["bank_txs"]
+    gt_exp: dict[str, dict[str, Any]] = dataset["ground_truth"]["expenses"]
+    gt_bank: dict[str, dict[str, Any]] = dataset["ground_truth"]["bank_txs"]
+
+    # 1. 运行 v2.0 全部 5 条规则（默认 v2.1 审计参数：3 天窗口、500 元门槛、开启时间与敏感词）
+    t0 = time.perf_counter()
+    dup_alerts = detect_duplicate_claims(expenses)
+    split_alerts = detect_split_approvals(expenses, window_days=3)
+    outlier_alerts = detect_amount_outliers(expenses, materiality_threshold=Decimal("500"))
+    timing_alerts = detect_timing_anomalies(expenses, materiality_threshold=Decimal("500"))
+    keyword_alerts = detect_keyword_red_flags(expenses)
+    rules_elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    # 2. 运行 v2.0 银企对账引擎（3 天清算容差）
+    t1 = time.perf_counter()
+    recon_result = reconcile_ledger_and_bank(expenses, bank_txs, date_tolerance_days=3)
+    recon_elapsed_ms = round((time.perf_counter() - t1) * 1000.0, 2)
+
+    # 3. 提取各规则命中的凭证集合
+    pred_dup = {vid for a in dup_alerts for vid in a["voucher_ids"]}
+    pred_split = {vid for a in split_alerts for vid in a["voucher_ids"]}
+    pred_outlier = {a["voucher_id"] for a in outlier_alerts}
+    pred_timing = {a["voucher_id"] for a in timing_alerts}
+    pred_keyword = {a["voucher_id"] for a in keyword_alerts}
+    pred_any_audit = pred_dup | pred_split | pred_outlier | pred_timing | pred_keyword
+
+    all_vids = set(gt_exp.keys())
+    true_any_audit = {v for v, info in gt_exp.items() if info["label"] in AUDIT_POSITIVE_LABELS}
+
+    # 4. 计算凭证级总体与分规则级指标
+    overall_audit_metrics = _evaluate_voucher_set(all_vids, true_any_audit, pred_any_audit)
+
+    rule_metrics = {
+        "duplicate_claims": _evaluate_voucher_set(
+            all_vids,
+            {v for v, info in gt_exp.items() if info["label"] in ("exact_duplicate", "fuzzy_vendor_duplicate")},
+            pred_dup,
+        ),
+        "split_approvals": _evaluate_voucher_set(
+            all_vids,
+            {v for v, info in gt_exp.items() if info["label"] in ("split_approval", "fuzzy_vendor_split")},
+            pred_split,
+        ),
+        "amount_outliers": _evaluate_voucher_set(
+            all_vids,
+            {v for v, info in gt_exp.items() if info["label"] == "true_outlier"},
+            pred_outlier,
+        ),
+        "timing_anomalies": _evaluate_voucher_set(
+            all_vids,
+            {v for v, info in gt_exp.items() if info["label"] == "timing_anomaly"},
+            pred_timing,
+        ),
+        "keyword_red_flags": _evaluate_voucher_set(
+            all_vids,
+            {v for v, info in gt_exp.items() if info["label"] == "keyword_red_flag"},
+            pred_keyword,
+        ),
+    }
+
+    # 5. 计算银企对账差异级指标（按每条对账输出项归因：正类=真实差异，负类=真实无差异）
+    recon_tp = 0
+    recon_fp = 0
+    recon_fn = 0
+    recon_tn = 0
+
+    consolidated_false_diff_items = 0
+    bank_fee_false_mismatch_items = 0
+
+    for item in recon_result["items"]:
+        status = item["match_status"]
+        vid = item.get("voucher_id")
+        btx = item.get("bank_tx_id")
+
+        exp_r_label = gt_exp[vid]["recon_label"] if vid and vid in gt_exp else None
+        bank_r_label = gt_bank[btx]["recon_label"] if btx and btx in gt_bank else None
+
+        is_true_diff = (exp_r_label in RECON_POSITIVE_LABELS) or (bank_r_label in RECON_POSITIVE_LABELS)
+        is_pred_diff = status != "MATCHED"
+
+        if is_true_diff and is_pred_diff:
+            recon_tp += 1
+        elif (not is_true_diff) and is_pred_diff:
+            recon_fp += 1
+            if exp_r_label == "hard_neg_consolidated_payment" or bank_r_label == "hard_neg_consolidated_payment":
+                consolidated_false_diff_items += 1
+            if (exp_r_label == "hard_neg_bank_fee" or bank_r_label == "hard_neg_bank_fee") and status == "AMOUNT_MISMATCH":
+                bank_fee_false_mismatch_items += 1
+        elif is_true_diff and (not is_pred_diff):
+            recon_fn += 1
+        else:
+            recon_tn += 1
+
+    reconciliation_metrics = compute_binary_metrics(recon_tp, recon_fp, recon_fn, recon_tn)
+
+    # 6. 分场景盲区诊断表（4 大具体盲区）
+    fuzzy_dup_vids = {v for v, info in gt_exp.items() if info["label"] == "fuzzy_vendor_duplicate"}
+    fuzzy_split_vids = {v for v, info in gt_exp.items() if info["label"] == "fuzzy_vendor_split"}
+    skewed_normal_vids = {v for v, info in gt_exp.items() if info["label"] == "hard_neg_skewed_normal"}
+    small_sample_vids = {v for v, info in gt_exp.items() if info["label"] == "hard_neg_small_sample"}
+    consolidated_exp_vids = {v for v, info in gt_exp.items() if info["recon_label"] == "hard_neg_consolidated_payment"}
+    bank_fee_vids = {v for v, info in gt_exp.items() if info["recon_label"] == "hard_neg_bank_fee"}
+
+    blind_spot_diagnosis = {
+        "fuzzy_vendor_duplicate": {
+            "total_vouchers": len(fuzzy_dup_vids),
+            "detected": len(fuzzy_dup_vids & pred_dup),
+            "missed_fn": len(fuzzy_dup_vids - pred_dup),
+        },
+        "fuzzy_vendor_split": {
+            "total_vouchers": len(fuzzy_split_vids),
+            "detected": len(fuzzy_split_vids & pred_split),
+            "missed_fn": len(fuzzy_split_vids - pred_split),
+        },
+        "skewed_normal_outliers": {
+            "total_vouchers": len(skewed_normal_vids),
+            "false_positive_fp": len(skewed_normal_vids & pred_outlier),
+        },
+        "small_sample_category_outliers": {
+            "total_vouchers": len(small_sample_vids),
+            "false_positive_fp": len(small_sample_vids & pred_outlier),
+        },
+        "consolidated_payment_false_diffs": {
+            "total_consolidated_expenses": len(consolidated_exp_vids),
+            "false_diff_items_fp": consolidated_false_diff_items,
+        },
+        "bank_fee_false_mismatches": {
+            "total_fee_vouchers": len(bank_fee_vids),
+            "false_mismatch_items_fp": bank_fee_false_mismatch_items,
+        },
+    }
+
+    return {
+        "version": "v2.0.0",
+        "seed": seed,
+        "dataset_stats": {
+            "total_expenses": len(expenses),
+            "total_bank_txs": len(bank_txs),
+            "audit_positive_vouchers": len(true_any_audit),
+            "audit_negative_vouchers": len(all_vids) - len(true_any_audit),
+        },
+        "performance_ms": {
+            "rules_scan_ms": rules_elapsed_ms,
+            "reconciliation_ms": recon_elapsed_ms,
+        },
+        "overall_audit_metrics": overall_audit_metrics,
+        "rule_metrics": rule_metrics,
+        "reconciliation_metrics": reconciliation_metrics,
+        "blind_spot_diagnosis": blind_spot_diagnosis,
+    }
+
+
+def _fmt_pct(val: float) -> str:
+    return f"{val * 100:.1f}%"
+
+
+def render_markdown_report(report: dict[str, Any]) -> str:
+    """将结构化评测结果渲染为可读 Markdown 基准底片。"""
+    ds = report["dataset_stats"]
+    perf = report["performance_ms"]
+    ov = report["overall_audit_metrics"]
+    rc = report["reconciliation_metrics"]
+    bs = report["blind_spot_diagnosis"]
+
+    lines = [
+        f"# LedgerGuard {report['version']} 精准度基线评测报告（seed={report['seed']}）",
+        "",
+        "## 1. 数据集规模与性能",
+        "",
+        f"- 报销流水总数：**{ds['total_expenses']} 笔**（审计正样本 {ds['audit_positive_vouchers']} 笔 / 负样本 {ds['audit_negative_vouchers']} 笔）",
+        f"- 配套银行流水总数：**{ds['total_bank_txs']} 笔**",
+        f"- 5 条审计规则全量扫描耗时：`{perf['rules_scan_ms']} ms`",
+        f"- 银企 1 对 1 对账耗时：`{perf['reconciliation_ms']} ms`",
+        "",
+        "## 2. 总体与分规则核心评测指标",
+        "",
+        "| 评测维度 | TP | FP | FN | TN | 查准率 (Precision) | 查全率 (Recall) | F1 分数 | 误报率 (FPR) |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        (
+            f"| **单表审计总体（凭证级）** | {ov['tp']} | {ov['fp']} | {ov['fn']} | {ov['tn']} | "
+            f"{_fmt_pct(ov['precision'])} | {_fmt_pct(ov['recall'])} | {_fmt_pct(ov['f1'])} | {_fmt_pct(ov['fpr'])} |"
+        ),
+    ]
+
+    rule_cn = {
+        "duplicate_claims": "规则 1：重复报销",
+        "split_approvals": "规则 2：同日/跨日拆单",
+        "amount_outliers": "规则 3：IQR 大额尖峰",
+        "timing_anomalies": "规则 4：周末/月末突击",
+        "keyword_red_flags": "规则 5：摘要敏感红旗词",
+    }
+    for key, label in rule_cn.items():
+        m = report["rule_metrics"][key]
+        lines.append(
+            f"| {label} | {m['tp']} | {m['fp']} | {m['fn']} | {m['tn']} | "
+            f"{_fmt_pct(m['precision'])} | {_fmt_pct(m['recall'])} | {_fmt_pct(m['f1'])} | {_fmt_pct(m['fpr'])} |"
+        )
+
+    lines.append(
+        f"| **银企对账差异检测** | {rc['tp']} | {rc['fp']} | {rc['fn']} | {rc['tn']} | "
+        f"{_fmt_pct(rc['precision'])} | {_fmt_pct(rc['recall'])} | {_fmt_pct(rc['f1'])} | {_fmt_pct(rc['fpr'])} |"
+    )
+
+    lines.extend(
+        [
+            "",
+            "## 3. 分场景盲区诊断表（v3.2 / v3.3 精准度优化靶点）",
+            "",
+            "| 诊断场景 | 样本量 | 暴露问题（漏报 FN / 误报 FP） | 根因定位 |",
+            "| :--- | ---: | :--- | :--- |",
+            (
+                f"| 1a. 实体变体重复报销 | {bs['fuzzy_vendor_duplicate']['total_vouchers']} 笔 | "
+                f"**漏报 {bs['fuzzy_vendor_duplicate']['missed_fn']} 笔**（仅命中 {bs['fuzzy_vendor_duplicate']['detected']} 笔） | "
+                "缺乏供应商名称归一化（简称/全称/全角空格/分公司后缀）与容差日期匹配 |"
+            ),
+            (
+                f"| 1b. 实体变体跨日拆单 | {bs['fuzzy_vendor_split']['total_vouchers']} 笔 | "
+                f"**漏报 {bs['fuzzy_vendor_split']['missed_fn']} 笔**（仅命中 {bs['fuzzy_vendor_split']['detected']} 笔） | "
+                "拆单分组键直接使用原始供应商字符串，变体无法归入同一实体 |"
+            ),
+            (
+                f"| 2a. 正常右偏大额单据 | {bs['skewed_normal_outliers']['total_vouchers']} 笔 | "
+                f"**误报 {bs['skewed_normal_outliers']['false_positive_fp']} 笔** | "
+                "普通对称 1.5xIQR 对真实企业右偏金额分布过于敏感 |"
+            ),
+            (
+                f"| 2b. 小样本冷门类别 | {bs['small_sample_category_outliers']['total_vouchers']} 笔 | "
+                f"**误报 {bs['small_sample_category_outliers']['false_positive_fp']} 笔** | "
+                "min_group_size=4 门槛偏低，5 笔小样本下四分位距极易被压缩触发误报 |"
+            ),
+            (
+                f"| 3. N 对 1 合并银行付款 | {bs['consolidated_payment_false_diffs']['total_consolidated_expenses']} 笔报销 | "
+                f"**假差异 {bs['consolidated_payment_false_diffs']['false_diff_items_fp']} 条** | "
+                "当前仅支持 1 对 1 核销，合并转账拆不开导致账面与银行双边均报差异 |"
+            ),
+            (
+                f"| 4. 跨行手续费 2 元尾差 | {bs['bank_fee_false_mismatches']['total_fee_vouchers']} 笔 | "
+                f"**假金额不符 {bs['bank_fee_false_mismatches']['false_mismatch_items_fp']} 条** | "
+                "金额校验要求绝对 0 分差，未识别小额银行手续费容差 |"
+            ),
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def save_baseline_reports(report: dict[str, Any], output_dir: Path = REPORTS_DIR) -> tuple[Path, Path]:
+    """将基线评测结果落盘为 JSON 与 Markdown 底片。"""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    json_path = output_dir / "baseline_v20.json"
+    md_path = output_dir / "baseline_v20.md"
+
+    json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    md_path.write_text(render_markdown_report(report), encoding="utf-8")
+    return json_path, md_path
+
+
+def main() -> None:
+    report = evaluate_v20_baseline(seed=42)
+    json_path, md_path = save_baseline_reports(report)
+    print(render_markdown_report(report))
+    print(f"基线底片已保存：\n  - {json_path}\n  - {md_path}")
+
+
+if __name__ == "__main__":
+    main()
