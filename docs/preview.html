@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LedgerGuard 账本守卫 · 静态界面预览</title>
+  <title>LedgerGuard v2.1 账本守卫 · 财务审计风控工作台（静态预览）</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -14,250 +14,131 @@
       min-height: 100vh;
     }
 
-    /* 左侧导航栏 */
+    /* 左侧控制栏（无重复页面导航，专职：数据接入 / 规则参数 / 部门筛选） */
     .sidebar {
-      width: 248px;
+      width: 268px;
       flex-shrink: 0;
       border-right: 1px solid #F1F5F9;
-      padding: 24px 18px;
+      padding: 22px 18px;
       display: flex;
       flex-direction: column;
       background: #FFFFFF;
     }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      margin-bottom: 26px;
-    }
+    .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; }
     .brand-mark {
-      width: 30px;
-      height: 30px;
-      border-radius: 50%;
-      background: linear-gradient(135deg, #1A56FF, #6366F1);
-      color: #FFF;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 11px;
-      font-weight: 800;
+      width: 28px; height: 28px; border-radius: 7px; background: #0F172A; color: #FFF;
+      display: flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 800;
     }
-    .brand-name { font-size: 15px; font-weight: 700; line-height: 1.2; }
-    .brand-sub { font-size: 11px; color: #94A3B8; }
-
-    .nav-item {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 9px 12px;
-      border-radius: 8px;
-      font-size: 13.5px;
-      color: #475569;
-      margin-bottom: 4px;
-      cursor: pointer;
-      transition: background 0.15s;
-    }
-    .nav-item:hover { background: #F8F9FC; }
-    .nav-item.active {
-      background: #F2F0FF;
-      color: #0F172A;
-      font-weight: 600;
-    }
-    .nav-badge {
-      background: #E11D48;
-      color: #FFF;
-      font-size: 11px;
-      font-weight: 700;
-      padding: 1px 6px;
-      border-radius: 4px;
-    }
+    .brand-name { font-size: 15px; font-weight: 750; line-height: 1.2; }
+    .brand-sub { font-size: 11px; color: #64748B; }
     .status-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      margin-top: 16px;
-      padding: 4px 10px;
-      border-radius: 6px;
-      background: #ECFDF5;
-      color: #059669;
-      font-size: 12px;
-      font-weight: 600;
-      width: fit-content;
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 6px;
+      background: #ECFDF5; color: #059669; border: 1px solid #A7F3D0; font-size: 11.5px; font-weight: 600;
+      width: fit-content; margin-bottom: 14px;
     }
-    .sidebar-footer {
-      margin-top: auto;
-      padding-top: 18px;
-      border-top: 1px solid #F1F5F9;
+    .sb-section { padding-top: 14px; margin-top: 14px; border-top: 1px solid #F1F5F9; }
+    .sb-title { font-size: 12px; font-weight: 700; color: #0F172A; margin-bottom: 10px; }
+    .upload-box {
+      border: 1px dashed #CBD5E1; border-radius: 8px; padding: 12px; text-align: center;
+      font-size: 12px; color: #64748B; background: #F8FAFC; margin-bottom: 10px;
     }
-    .prog-label { font-size: 12px; color: #94A3B8; margin-bottom: 4px; }
-    .prog-val { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; margin-bottom: 8px; }
-    .prog-val span { font-size: 12px; font-weight: 500; color: #94A3B8; }
-    .prog-track { height: 6px; background: #F1F5F9; border-radius: 999px; overflow: hidden; }
-    .prog-fill { height: 100%; width: 98.5%; background: #0F172A; border-radius: 999px; }
+    .btn-primary {
+      width: 100%; background: #0F172A; color: #FFF; border: none; border-radius: 7px;
+      padding: 8px 12px; font-size: 12.5px; font-weight: 600; cursor: pointer; margin-bottom: 6px;
+    }
+    .btn-secondary {
+      width: 100%; background: #F8FAFC; color: #0F172A; border: 1px solid #E2E8F0; border-radius: 7px;
+      padding: 7px 12px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+    }
+    .param-group { margin-bottom: 10px; }
+    .param-label { display: flex; justify-content: space-between; font-size: 11.5px; color: #475569; margin-bottom: 4px; }
+    .param-val { color: #1A56FF; font-weight: 700; font-variant-numeric: tabular-nums; }
+    input[type="range"] { width: 100%; accent-color: #1A56FF; cursor: pointer; }
+    select.param-select {
+      width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid #E2E8F0; font-size: 12px; background: #FFF;
+    }
+    .check-row { display: flex; align-items: center; gap: 7px; font-size: 12px; color: #334155; margin-top: 7px; cursor: pointer; }
+    .check-row input { accent-color: #1A56FF; }
 
-    /* 主内容区 */
-    .main {
-      flex: 1;
-      padding: 28px 36px 40px;
-      max-width: 1200px;
+    /* 主工作区（顶部 Tab 作为唯一视图导航） */
+    .main { flex: 1; padding: 26px 34px 40px; max-width: 1240px; }
+    .topbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+    .title-group { display: flex; align-items: baseline; gap: 12px; }
+    .page-title { font-size: 24px; font-weight: 800; letter-spacing: -0.025em; }
+    .page-meta { font-size: 12.5px; color: #64748B; }
+    .btn-top {
+      background: #0F172A; color: #FFF; border: none; border-radius: 7px;
+      padding: 8px 16px; font-size: 12.5px; font-weight: 600; cursor: pointer;
     }
-    .topbar {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 18px;
-    }
-    .title-group {
-      display: flex;
-      align-items: baseline;
-      gap: 14px;
-    }
-    .page-title { font-size: 26px; font-weight: 800; letter-spacing: -0.025em; }
-    .page-meta { font-size: 13px; color: #94A3B8; }
-    .btn-dark {
-      background: #0F172A;
-      color: #FFF;
-      border: none;
-      border-radius: 8px;
-      padding: 9px 16px;
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .btn-dark:hover { background: #1E293B; }
 
-    .tabs {
-      display: flex;
-      gap: 20px;
-      border-bottom: 1px solid #F1F5F9;
-      margin-bottom: 24px;
+    /* 无框极简横向指标条 */
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0; margin-bottom: 22px; }
+    .kpi-card {
+      background: transparent; border: none; border-right: 1px solid #ECEEF2; padding: 4px 20px 4px 4px;
     }
+    .kpi-card:last-child { border-right: none; }
+    .kpi-head { font-size: 14.5px; font-weight: 600; color: #334155; margin-bottom: 6px; }
+    .kpi-val { font-size: 28px; font-weight: 800; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+
+    .tabs { display: flex; gap: 20px; border-bottom: 1px solid #E2E8F0; margin-bottom: 20px; }
     .tab-btn {
-      background: none;
-      border: none;
-      border-bottom: 2px solid transparent;
-      padding: 10px 2px;
-      font-size: 14px;
-      color: #94A3B8;
-      cursor: pointer;
-      font-weight: 500;
+      background: none; border: none; border-bottom: 2px solid transparent; padding: 9px 2px;
+      font-size: 13.5px; color: #64748B; cursor: pointer; font-weight: 500;
     }
-    .tab-btn.active {
-      color: #0F172A;
-      font-weight: 700;
-      border-bottom-color: #1A56FF;
-    }
+    .tab-btn.active { color: #0F172A; font-weight: 700; border-bottom-color: #1A56FF; }
     .tab-panel { display: none; }
     .tab-panel.active { display: block; }
 
-    /* 三栏分析视图 */
-    .grid-3 {
-      display: grid;
-      grid-template-columns: 1.05fr 1.3fr 1.05fr;
-      gap: 28px;
-      margin-bottom: 30px;
-      align-items: start;
-    }
-    .widget-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: baseline;
-      margin-bottom: 10px;
-    }
-    .widget-title { font-size: 15px; font-weight: 700; color: #0F172A; }
-    .widget-link { font-size: 12px; font-weight: 600; color: #1A56FF; }
-    .widget-legend { font-size: 11px; color: #94A3B8; }
-    .big-metric {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      margin: 4px 0;
-    }
-    .big-val { font-size: 27px; font-weight: 800; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
-    .pill-green {
-      background: #ECFDF5;
-      color: #059669;
-      padding: 3px 8px;
-      border-radius: 6px;
-      font-size: 11.5px;
-      font-weight: 600;
-    }
-    .big-sub { font-size: 12px; color: #94A3B8; margin-bottom: 12px; }
+    .grid-3 { display: grid; grid-template-columns: 1.08fr 1.25fr 1.05fr; gap: 22px; margin-bottom: 24px; align-items: start; }
+    .widget-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; }
+    .widget-title { font-size: 14.5px; font-weight: 700; color: #0F172A; }
+    .widget-sub { font-size: 11.5px; color: #64748B; }
 
-    /* 风险热力矩阵 */
-    .heatmap {
-      display: grid;
-      grid-template-columns: 76px repeat(3, 1fr);
-      gap: 6px;
-      align-items: center;
-      margin-top: 6px;
-    }
-    .hm-row-label { font-size: 11px; color: #64748B; text-align: right; padding-right: 4px; }
-    .hm-col-label { font-size: 11px; color: #94A3B8; text-align: center; padding-top: 4px; }
-    .hm-cell {
-      height: 28px;
-      border-radius: 6px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 12px;
-      font-weight: 700;
-      font-variant-numeric: tabular-nums;
-    }
-    .hm-0 { background: #F3F1FF; }
-    .hm-1 { background: #DDD6FE; color: #0F172A; }
-    .hm-3 { background: #B4A5F8; color: #0F172A; }
-    .hm-4 { background: #6E76FF; color: #FFF; }
-    .hm-5 { background: #1A56FF; color: #FFF; }
+    .rule-bars { display: flex; flex-direction: column; gap: 11px; margin-top: 10px; }
+    .rule-bar-row { display: grid; grid-template-columns: 110px 1fr 38px; gap: 8px; align-items: center; font-size: 12px; }
+    .rule-bar-track { height: 18px; background: #F8FAFC; border-radius: 5px; overflow: hidden; }
+    .rule-bar-fill { height: 100%; border-radius: 5px; transition: width 0.2s; }
+    .fill-high { background: #E11D48; }
+    .fill-med { background: #D97706; }
+    .rule-bar-num { text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; }
 
-    /* 下半区两栏 */
-    .grid-2 {
-      display: grid;
-      grid-template-columns: 1.85fr 1fr;
-      gap: 28px;
-      align-items: start;
-    }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th {
-      text-align: left;
-      font-size: 12px;
-      font-weight: 500;
-      color: #94A3B8;
-      padding: 8px 10px;
-      border-bottom: 1px solid #F1F5F9;
-    }
-    td {
-      padding: 11px 10px;
-      border-bottom: 1px solid #F1F5F9;
-      font-variant-numeric: tabular-nums;
-    }
+    .grid-2 { display: grid; grid-template-columns: 1.65fr 1.1fr; gap: 24px; align-items: start; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th { text-align: left; font-size: 11.5px; font-weight: 500; color: #64748B; padding: 8px 9px; border-bottom: 1px solid #E2E8F0; }
+    td { padding: 9px; border-bottom: 1px solid #F1F5F9; font-variant-numeric: tabular-nums; }
     .num { text-align: right; font-weight: 600; }
-    .bar-wrap { display: flex; align-items: center; gap: 10px; }
-    .bar-bg { flex: 1; height: 6px; background: #F1F5F9; border-radius: 999px; overflow: hidden; }
-    .bar-fg { height: 100%; background: #0F172A; border-radius: 999px; }
 
-    .promo-card {
-      background: linear-gradient(155deg, #F5F6FA, #EEF0F9);
-      border-radius: 16px;
-      padding: 20px 22px;
-    }
-    .promo-title { font-size: 15px; font-weight: 700; margin-bottom: 6px; }
-    .promo-accent { color: #1A56FF; }
-    .promo-desc { font-size: 13px; color: #64748B; line-height: 1.6; }
+    .badge { display: inline-block; padding: 2px 7px; border-radius: 5px; font-size: 11px; font-weight: 600; }
+    .badge-high { color: #E11D48; background: #FFF1F2; border: 1px solid #FECDD3; }
+    .badge-med { color: #D97706; background: #FFFBEB; border: 1px solid #FDE68A; }
+    .badge-clean { color: #059669; background: #ECFDF5; border: 1px solid #A7F3D0; }
+    .badge-denoised { color: #64748B; background: #F1F5F9; border: 1px solid #E2E8F0; }
 
-    /* 风险明细行 */
-    .alert-row {
-      padding: 13px 4px;
-      border-bottom: 1px solid #F1F5F9;
+    .prio-card {
+      background: transparent; border: none; border-bottom: 1px solid #F1F5F9;
+      padding: 12px 6px; margin-bottom: 0; transition: background 0.12s;
     }
-    .alert-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
-    .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
-    .dot-high { background: #E11D48; }
-    .dot-med { background: #F59E0B; }
-    .pill-high { background: #FFF1F2; color: #E11D48; padding: 2px 7px; border-radius: 5px; font-size: 11px; font-weight: 600; }
-    .pill-med { background: #FFFBEB; color: #B45309; padding: 2px 7px; border-radius: 5px; font-size: 11px; font-weight: 600; }
-    .alert-summary { font-size: 13.5px; color: #334155; margin-bottom: 3px; font-variant-numeric: tabular-nums; }
-    .alert-meta { font-size: 12px; color: #94A3B8; font-family: ui-monospace, Consolas, monospace; }
+    .prio-card:hover { background: #F8FAFC; }
+    .prio-top { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px; }
+    .prio-amt { font-size: 15px; font-weight: 750; color: #0F172A; font-variant-numeric: tabular-nums; }
+    .prio-sev { font-size: 12px; font-weight: 600; color: #E11D48; margin-left: 6px; }
+    .prio-meta { font-size: 12px; color: #475569; font-family: ui-monospace, Consolas, monospace; margin-bottom: 3px; }
+    .prio-desc { font-size: 12.5px; color: #64748B; }
+
+    .alert-card {
+      border: 1px solid #E2E8F0; border-left: 3px solid #E11D48; border-radius: 8px;
+      padding: 11px 14px; margin-bottom: 8px;
+    }
+    .alert-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 5px; flex-wrap: wrap; }
+    .trace-pill {
+      font-size: 11.5px; color: #334155; background: #F8FAFC; border: 1px solid #E2E8F0;
+      padding: 2px 7px; border-radius: 5px; font-family: ui-monospace, Consolas, monospace;
+    }
+    .ai-grid { display: grid; grid-template-columns: 1.45fr 1fr; gap: 22px; }
+    .ev-card {
+      border: 1px solid #E2E8F0; border-left: 3px solid #1A56FF; border-radius: 8px;
+      padding: 10px 12px; margin-bottom: 8px;
+    }
   </style>
 </head>
 <body>
@@ -266,227 +147,382 @@
       <div class="brand-mark">LG</div>
       <div>
         <div class="brand-name">LedgerGuard</div>
-        <div class="brand-sub">audit solution</div>
+        <div class="brand-sub">财务审计风控工作台 · v2.1</div>
       </div>
     </div>
+    <div class="status-pill">● 离线预览 · 已校准高信噪比口径</div>
 
-    <div class="nav-item active" onclick="switchTab('overview', this)"><span>审计分析</span></div>
-    <div class="nav-item" onclick="switchTab('alerts', this)"><span>风险告警</span><span class="nav-badge">16</span></div>
-    <div class="nav-item" onclick="switchTab('alerts', this)"><span>脏数据隔离</span><span class="nav-badge">3</span></div>
-    <div class="nav-item" onclick="switchTab('ai', this)"><span>AI 风险简报</span></div>
+    <div class="sb-section">
+      <div class="sb-title">1. 数据接入</div>
+      <div class="upload-box">拖拽或选择报销流水 .csv<br /><span style="font-size:11px;color:#94A3B8;">sample_expenses.csv（200 行）</span></div>
+      <button class="btn-primary" onclick="alert('运行完整前后端服务后，点击此处上传真实 CSV 排查')">开始审计排查</button>
+      <button class="btn-secondary" onclick="recalc()">一键体验演示账单</button>
+    </div>
 
-    <div class="status-pill">● 静态预览版 · sample_expenses.csv</div>
-
-    <div class="sidebar-footer">
-      <div class="prog-label">数据洁净率</div>
-      <div class="prog-val">197 / 200 <span>(98.5%)</span></div>
-      <div class="prog-track"><div class="prog-fill"></div></div>
+    <div class="sb-section">
+      <div class="sb-title">2. 审计规则与重要性参数</div>
+      <div class="param-group">
+        <div class="param-label"><span>拆单滑动窗口</span><span class="param-val" id="val-win">3 天</span></div>
+        <input type="range" id="ctrl-win" min="1" max="7" value="3" oninput="recalc()" />
+      </div>
+      <div class="param-group">
+        <div class="param-label"><span>重要性水平门槛</span><span class="param-val" id="val-mat">¥500</span></div>
+        <select class="param-select" id="ctrl-mat" onchange="recalc()">
+          <option value="0">¥0（展示全部低额噪音）</option>
+          <option value="500" selected>¥500（默认审计降噪）</option>
+        </select>
+      </div>
+      <label class="check-row"><input type="checkbox" id="ctrl-time" checked onchange="recalc()" /><span>非工作日 / 期末突击检测</span></label>
+      <label class="check-row"><input type="checkbox" id="ctrl-kw" checked onchange="recalc()" /><span>摘要敏感词红旗检测</span></label>
     </div>
   </aside>
 
   <main class="main">
     <div class="topbar">
       <div class="title-group">
-        <h1 class="page-title">审计分析</h1>
-        <span class="page-meta">批次 #1 · sample_expenses.csv · 离线静态预览</span>
+        <h1 class="page-title">审计工作台 · 批次 #1</h1>
       </div>
-      <button class="btn-dark" onclick="alert('正式运行时点击此处可导出脏数据 CSV（UTF-8-SIG，Excel 打开不乱码）')">导出脏数据 CSV ↑</button>
+      <button class="btn-top" onclick="switchTab('ai')">生成 AI 风险简报</button>
     </div>
 
+    <!-- 4 项无框极简指标 -->
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-head">合法报销总额</div>
+        <div class="kpi-val">¥247,448.20</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-head">涉险金额（去重）</div>
+        <div class="kpi-val" style="color:#E11D48;">¥135,755.33</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-head">命中风险告警</div>
+        <div class="kpi-val" id="kpi-alerts" style="color:#E11D48;">18 项</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-head">脏数据隔离</div>
+        <div class="kpi-val">3 条</div>
+      </div>
+    </div>
+
+    <!-- 唯一视图导航 -->
     <div class="tabs">
       <button class="tab-btn active" data-tab="overview" onclick="switchTab('overview')">分析总览</button>
       <button class="tab-btn" data-tab="alerts" onclick="switchTab('alerts')">风险明细与脏数据</button>
+      <button class="tab-btn" data-tab="raw" onclick="switchTab('raw')">原始流水核查</button>
       <button class="tab-btn" data-tab="ai" onclick="switchTab('ai')">AI 风险简报</button>
     </div>
 
-    <!-- Tab 1 -->
+    <!-- Tab 1: 分析总览 -->
     <section id="tab-overview" class="tab-panel active">
       <div class="grid-3">
-        <!-- 左：总额 + 细折线 -->
+        <!-- 左：按真实日期走势图 -->
         <div>
           <div class="widget-head">
-            <span class="widget-title">合法报销总额</span>
-            <span class="widget-link">6 个部门</span>
+            <span class="widget-title">按日期报销与涉险走势</span>
+            <span class="widget-sub"><span style="color:#1A56FF;">—</span> 总额 &nbsp;<span style="color:#E11D48;">●</span> 涉险高点</span>
           </div>
-          <div class="big-metric">
-            <span class="big-val">¥217,296.54</span>
-            <span class="pill-green">98.5% 洁净</span>
-          </div>
-          <div class="big-sub">部门均值 ¥36,216.09 · 合法 197 笔</div>
-          <svg viewBox="0 0 280 140" width="100%" height="140">
-            <defs>
-              <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stop-color="#1A56FF" stop-opacity="0.14"/>
-                <stop offset="100%" stop-color="#1A56FF" stop-opacity="0.01"/>
-              </linearGradient>
-            </defs>
-            <polyline fill="none" stroke="#E2E8F0" stroke-width="2" points="22,95 68,87 114,79 160,71 206,63 252,55"/>
-            <polygon fill="url(#areaGrad)" points="22,118 22,92 68,86 114,71 160,64 206,42 252,18 252,118"/>
-            <polyline fill="none" stroke="#1A56FF" stroke-width="2.5" points="22,92 68,86 114,71 160,64 206,42 252,18"/>
-            <circle cx="22" cy="92" r="3.5" fill="#1A56FF"/><circle cx="68" cy="86" r="3.5" fill="#1A56FF"/>
-            <circle cx="114" cy="71" r="3.5" fill="#1A56FF"/><circle cx="160" cy="64" r="3.5" fill="#1A56FF"/>
-            <circle cx="206" cy="42" r="3.5" fill="#1A56FF"/><circle cx="252" cy="18" r="3.5" fill="#1A56FF"/>
-            <g font-size="10" fill="#94A3B8" text-anchor="middle">
-              <text x="22" y="134">运营部</text><text x="68" y="134">财务部</text>
-              <text x="114" y="134">销售部</text><text x="160" y="134">研发部</text>
-              <text x="206" y="134">行政部</text><text x="252" y="134">市场部</text>
-            </g>
-          </svg>
-        </div>
-
-        <!-- 中：钴蓝 + 薰衣草紫堆叠柱状图 -->
-        <div>
-          <div class="widget-head">
-            <span class="widget-title">部门支出</span>
-            <span class="widget-legend"><span style="color:#1A56FF;">■</span> 核心 &nbsp; <span style="color:#B4A5F8;">■</span> 浮动 &nbsp; --- 均值</span>
-          </div>
-          <svg viewBox="0 0 360 220" width="100%" height="220">
+          <svg viewBox="0 0 320 215" width="100%" height="215">
             <g stroke="#F1F5F9" stroke-width="1">
-              <line x1="42" y1="24" x2="348" y2="24"/><line x1="42" y1="68" x2="348" y2="68"/>
-              <line x1="42" y1="112" x2="348" y2="112"/><line x1="42" y1="156" x2="348" y2="156"/>
-              <line x1="42" y1="196" x2="348" y2="196"/>
+              <line x1="36" y1="25" x2="310" y2="25"/><line x1="36" y1="75" x2="310" y2="75"/>
+              <line x1="36" y1="125" x2="310" y2="125"/><line x1="36" y1="175" x2="310" y2="175"/>
             </g>
-            <g font-size="10" fill="#94A3B8" text-anchor="end">
-              <text x="36" y="28">¥80k</text><text x="36" y="72">¥60k</text>
-              <text x="36" y="116">¥40k</text><text x="36" y="160">¥20k</text><text x="36" y="199">¥0</text>
+            <g font-size="9.5" fill="#64748B" text-anchor="end">
+              <text x="32" y="29">¥40k</text><text x="32" y="79">¥25k</text>
+              <text x="32" y="129">¥10k</text><text x="32" y="179">¥0</text>
             </g>
-            <!-- 市场部 70039 -->
-            <rect x="56" y="88" width="28" height="108" fill="#1A56FF" rx="2"/>
-            <rect x="56" y="46" width="28" height="42" fill="#B4A5F8" rx="2"/>
-            <!-- 行政部 49811 -->
-            <rect x="106" y="119" width="28" height="77" fill="#1A56FF" rx="2"/>
-            <rect x="106" y="89" width="28" height="30" fill="#B4A5F8" rx="2"/>
-            <!-- 研发部 32721 -->
-            <rect x="156" y="145" width="28" height="51" fill="#1A56FF" rx="2"/>
-            <rect x="156" y="126" width="28" height="19" fill="#B4A5F8" rx="2"/>
-            <!-- 销售部 29200 -->
-            <rect x="206" y="151" width="28" height="45" fill="#1A56FF" rx="2"/>
-            <rect x="206" y="133" width="28" height="18" fill="#B4A5F8" rx="2"/>
-            <!-- 财务部 19419 -->
-            <rect x="256" y="166" width="28" height="30" fill="#1A56FF" rx="2"/>
-            <rect x="256" y="154" width="28" height="12" fill="#B4A5F8" rx="2"/>
-            <!-- 运营部 16107 -->
-            <rect x="306" y="171" width="28" height="25" fill="#1A56FF" rx="2"/>
-            <rect x="306" y="161" width="28" height="10" fill="#B4A5F8" rx="2"/>
-            <!-- 均值虚线 -->
-            <line x1="42" y1="118" x2="348" y2="118" stroke="#475569" stroke-width="1.3" stroke-dasharray="4,3"/>
-            <text x="346" y="112" font-size="10" fill="#64748B" text-anchor="end">均值</text>
-            <g font-size="10.5" fill="#64748B" text-anchor="middle">
-              <text x="70" y="213">市场部</text><text x="120" y="213">行政部</text>
-              <text x="170" y="213">研发部</text><text x="220" y="213">销售部</text>
-              <text x="270" y="213">财务部</text><text x="320" y="213">运营部</text>
+            <polyline fill="none" stroke="#1A56FF" stroke-width="2"
+              points="42,162 68,150 96,58 122,155 150,118 178,136 206,158 234,116 262,36 290,152 306,158"/>
+            <circle cx="96" cy="58" r="4.5" fill="#E11D48" stroke="#FFF" stroke-width="1.2"/>
+            <circle cx="150" cy="118" r="4.5" fill="#E11D48" stroke="#FFF" stroke-width="1.2"/>
+            <circle cx="234" cy="116" r="4.5" fill="#E11D48" stroke="#FFF" stroke-width="1.2"/>
+            <circle cx="262" cy="36" r="4.5" fill="#E11D48" stroke="#FFF" stroke-width="1.2"/>
+            <g font-size="9.5" fill="#64748B" text-anchor="middle">
+              <text x="48" y="198">01-05</text><text x="112" y="198">01-25</text>
+              <text x="178" y="198">02-15</text><text x="242" y="198">03-10</text><text x="300" y="198">03-30</text>
             </g>
           </svg>
         </div>
 
-        <!-- 右：薰衣草紫风险矩阵 -->
+        <!-- 中：各部门合规金额 vs 涉险金额堆叠柱图 -->
         <div>
           <div class="widget-head">
-            <span class="widget-title">风险矩阵</span>
-            <span class="widget-legend">共 16 项</span>
+            <span class="widget-title">各部门合规 vs. 涉险金额</span>
+            <span class="widget-sub"><span style="color:#1A56FF;">■</span> 合规 &nbsp;<span style="color:#E11D48;">■</span> 涉险（去重）</span>
           </div>
-          <div class="heatmap">
-            <div class="hm-row-label">市场部</div><div class="hm-cell hm-0"></div><div class="hm-cell hm-1">1</div><div class="hm-cell hm-4">4</div>
-            <div class="hm-row-label">行政部</div><div class="hm-cell hm-0"></div><div class="hm-cell hm-0"></div><div class="hm-cell hm-1">1</div>
-            <div class="hm-row-label">研发部</div><div class="hm-cell hm-0"></div><div class="hm-cell hm-1">1</div><div class="hm-cell hm-3">3</div>
-            <div class="hm-row-label">销售部</div><div class="hm-cell hm-0"></div><div class="hm-cell hm-0"></div><div class="hm-cell hm-1">1</div>
-            <div class="hm-row-label">财务部</div><div class="hm-cell hm-0"></div><div class="hm-cell hm-0"></div><div class="hm-cell hm-0"></div>
-            <div class="hm-row-label">运营部</div><div class="hm-cell hm-0"></div><div class="hm-cell hm-0"></div><div class="hm-cell hm-0"></div>
-            <div class="hm-row-label">跨部门/未分</div><div class="hm-cell hm-5">5</div><div class="hm-cell hm-0"></div><div class="hm-cell hm-0"></div>
-            <div></div><div class="hm-col-label">重复报销</div><div class="hm-col-label">疑似拆单</div><div class="hm-col-label">大额尖峰</div>
+          <svg viewBox="0 0 360 215" width="100%" height="215">
+            <g stroke="#F1F5F9" stroke-width="1">
+              <line x1="42" y1="22" x2="350" y2="22"/><line x1="42" y1="68" x2="350" y2="68"/>
+              <line x1="42" y1="114" x2="350" y2="114"/><line x1="42" y1="160" x2="350" y2="160"/>
+              <line x1="42" y1="190" x2="350" y2="190"/>
+            </g>
+            <g font-size="9.5" fill="#64748B" text-anchor="end">
+              <text x="36" y="26">¥80k</text><text x="36" y="72">¥60k</text>
+              <text x="36" y="118">¥40k</text><text x="36" y="164">¥20k</text><text x="36" y="193">¥0</text>
+            </g>
+            <!-- 市场部 74122 (合规 17841 + 涉险 56281) -->
+            <rect x="56" y="152" width="28" height="38" fill="#1A56FF" rx="2"/>
+            <rect x="56" y="34" width="28" height="118" fill="#E11D48" rx="2"/>
+            <!-- 行政部 50242 (合规 18396 + 涉险 31846) -->
+            <rect x="106" y="151" width="28" height="39" fill="#1A56FF" rx="2"/>
+            <rect x="106" y="84" width="28" height="67" fill="#E11D48" rx="2"/>
+            <!-- 研发部 35785 (合规 15831 + 涉险 19954) -->
+            <rect x="156" y="157" width="28" height="33" fill="#1A56FF" rx="2"/>
+            <rect x="156" y="115" width="28" height="42" fill="#E11D48" rx="2"/>
+            <!-- 销售部 34827 (合规 16757 + 涉险 18070) -->
+            <rect x="206" y="155" width="28" height="35" fill="#1A56FF" rx="2"/>
+            <rect x="206" y="117" width="28" height="38" fill="#E11D48" rx="2"/>
+            <!-- 财务部 26745 (合规 22725 + 涉险 4020) -->
+            <rect x="256" y="142" width="28" height="48" fill="#1A56FF" rx="2"/>
+            <rect x="256" y="134" width="28" height="8" fill="#E11D48" rx="2"/>
+            <!-- 运营部 25726 (合规 20142 + 涉险 5584) -->
+            <rect x="306" y="148" width="28" height="42" fill="#1A56FF" rx="2"/>
+            <rect x="306" y="136" width="28" height="12" fill="#E11D48" rx="2"/>
+            <!-- 部门均值虚线 41241 -->
+            <line x1="42" y1="103" x2="350" y2="103" stroke="#475569" stroke-width="1.2" stroke-dasharray="4,3"/>
+            <text x="348" y="97" font-size="9.5" fill="#64748B" text-anchor="end">部门均值</text>
+            <g font-size="10" fill="#64748B" text-anchor="middle">
+              <text x="70" y="207">市场部</text><text x="120" y="207">行政部</text>
+              <text x="170" y="207">研发部</text><text x="220" y="207">销售部</text>
+              <text x="270" y="207">财务部</text><text x="320" y="207">运营部</text>
+            </g>
+          </svg>
+        </div>
+
+        <!-- 右：5 类规则命中分布 -->
+        <div>
+          <div class="widget-head">
+            <span class="widget-title">5 类规则命中分布</span>
+            <span class="widget-sub" id="rule-total-sub">共 18 项</span>
           </div>
+          <div class="rule-bars" id="rule-bars"></div>
         </div>
       </div>
 
       <div class="grid-2">
+        <!-- 左下：部门费用与风险汇总表 -->
         <div>
           <div class="widget-head">
-            <span><span class="widget-title">各部门汇总</span> <span style="font-size:12px;color:#94A3B8;margin-left:8px;">6 departments</span></span>
-            <span class="widget-link">精确到分</span>
+            <span class="widget-title">各部门费用与风险汇总表</span>
+            <span class="widget-sub">涉险金额按凭证去重</span>
           </div>
           <table>
             <thead>
-              <tr><th>部门</th><th class="num">笔数</th><th class="num">总金额</th><th style="width:34%;">占比</th></tr>
+              <tr><th>部门</th><th class="num">笔数</th><th class="num">合法总额</th><th class="num">涉险金额</th><th class="num">告警数</th></tr>
             </thead>
             <tbody>
-              <tr><td>市场部</td><td class="num">30 笔</td><td class="num">¥70038.86</td><td><div class="bar-wrap"><div class="bar-bg"><div class="bar-fg" style="width:32.2%"></div></div><span>32.2%</span></div></td></tr>
-              <tr><td>行政部</td><td class="num">33 笔</td><td class="num">¥49810.57</td><td><div class="bar-wrap"><div class="bar-bg"><div class="bar-fg" style="width:22.9%"></div></div><span>22.9%</span></div></td></tr>
-              <tr><td>研发部</td><td class="num">36 笔</td><td class="num">¥32720.73</td><td><div class="bar-wrap"><div class="bar-bg"><div class="bar-fg" style="width:15.1%"></div></div><span>15.1%</span></div></td></tr>
-              <tr><td>销售部</td><td class="num">31 笔</td><td class="num">¥29200.31</td><td><div class="bar-wrap"><div class="bar-bg"><div class="bar-fg" style="width:13.4%"></div></div><span>13.4%</span></div></td></tr>
-              <tr><td>财务部</td><td class="num">34 笔</td><td class="num">¥19419.23</td><td><div class="bar-wrap"><div class="bar-bg"><div class="bar-fg" style="width:8.9%"></div></div><span>8.9%</span></div></td></tr>
-              <tr><td>运营部</td><td class="num">33 笔</td><td class="num">¥16106.84</td><td><div class="bar-wrap"><div class="bar-bg"><div class="bar-fg" style="width:7.4%"></div></div><span>7.4%</span></div></td></tr>
+              <tr><td>市场部</td><td class="num">36 笔</td><td class="num">¥74,122.11</td><td class="num" style="color:#E11D48;">¥56,281.00</td><td class="num">4 项</td></tr>
+              <tr><td>行政部</td><td class="num">34 笔</td><td class="num">¥50,242.12</td><td class="num" style="color:#E11D48;">¥31,846.00</td><td class="num">4 项</td></tr>
+              <tr><td>研发部</td><td class="num">33 笔</td><td class="num">¥35,784.88</td><td class="num" style="color:#E11D48;">¥19,954.33</td><td class="num">2 项</td></tr>
+              <tr><td>销售部</td><td class="num">26 笔</td><td class="num">¥34,827.26</td><td class="num" style="color:#E11D48;">¥18,070.00</td><td class="num">4 项</td></tr>
+              <tr><td>财务部</td><td class="num">33 笔</td><td class="num">¥26,745.42</td><td class="num" style="color:#D97706;">¥4,020.00</td><td class="num">2 项</td></tr>
+              <tr><td>运营部</td><td class="num">35 笔</td><td class="num">¥25,726.41</td><td class="num" style="color:#D97706;">¥5,584.00</td><td class="num">2 项</td></tr>
             </tbody>
           </table>
         </div>
 
+        <!-- 右下：高危待查优先队列 Top 3 -->
         <div>
           <div class="widget-head">
-            <span class="widget-title">审计简报</span>
-            <span class="widget-link">可溯源</span>
+            <span class="widget-title">高危待查优先队列 Top 3</span>
+            <span class="widget-sub">按风险等级与金额排序</span>
           </div>
-          <div class="promo-card">
-            <div class="promo-title">发现 <span class="promo-accent">16 项</span> 风险告警</div>
-            <div class="promo-desc">
-              本批次隔离脏数据 <b>3 条</b>。<br />
-              点击顶部「AI 风险简报」标签页，即可基于确定性证据生成管理层中文报告。
+          <div class="prio-card">
+            <div class="prio-top">
+              <div><b style="font-size:14px;color:#0F172A;">大额异常尖峰</b><span class="prio-sev">· 高危</span></div>
+              <span class="prio-amt">¥36,400.00</span>
             </div>
+            <div class="prio-meta">市场部 · V2026-0174 · 第175行</div>
+            <div class="prio-desc">团队餐饮单笔金额远超该类别正常区间上边缘。</div>
+          </div>
+          <div class="prio-card">
+            <div class="prio-top">
+              <div><b style="font-size:14px;color:#0F172A;">大额异常尖峰</b><span class="prio-sev">· 高危</span></div>
+              <span class="prio-amt">¥28,600.00</span>
+            </div>
+            <div class="prio-meta">行政部 · V2026-0052 · 第53行</div>
+            <div class="prio-desc">办公用品单笔采购金额远超日常区间上边缘。</div>
+          </div>
+          <div class="prio-card">
+            <div class="prio-top">
+              <div><b style="font-size:14px;color:#0F172A;">大额异常尖峰</b><span class="prio-sev">· 高危</span></div>
+              <span class="prio-amt">¥9,850.00</span>
+            </div>
+            <div class="prio-meta">销售部 · V2026-0104 · 第105行</div>
+            <div class="prio-desc">市内交通单笔结算金额远超日常区间上边缘。</div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- Tab 2 -->
+    <!-- Tab 2: 风险明细与脏数据 -->
     <section id="tab-alerts" class="tab-panel">
-      <h3 style="font-size:15px;margin-bottom:10px;">代表性风险告警（共 16 项）</h3>
-      <div class="alert-row">
-        <div class="alert-head"><span class="dot dot-high"></span><b>重复报销</b><span class="pill-high">高风险</span></div>
-        <div class="alert-summary">2026-01-12 携程商旅 金额 1280.00 重复 2 次（V2026-0016、V2026-0017）</div>
-        <div class="alert-meta">凭证：V2026-0016、V2026-0017 · 行号：第17行、第18行</div>
+      <div class="widget-head" style="margin-bottom:12px;">
+        <span class="widget-title">强溯源风险告警清单（首行突出凭证号、原始行号与涉险金额）</span>
+        <span class="widget-sub" id="tab2-count">共 18 项</span>
       </div>
-      <div class="alert-row">
-        <div class="alert-head"><span class="dot dot-med"></span><b>疑似拆单</b><span class="pill-med">中风险</span></div>
-        <div class="alert-summary">2026-02-03 市场部 齐心办公 3 笔合计 14750.00 &gt;= 5000.00（V2026-0074、V2026-0075、V2026-0076）</div>
-        <div class="alert-meta">凭证：V2026-0074、V2026-0075、V2026-0076 · 行号：第75行、第76行、第77行</div>
+      <div class="alert-card">
+        <div class="alert-head">
+          <div><span class="badge badge-high">高危</span> <b>大额异常尖峰</b> <span class="trace-pill">凭证 V2026-0174 · 第175行</span></div>
+          <b style="color:#E11D48;">¥36,400.00</b>
+        </div>
+        <div style="font-size:13px;color:#334155;">市场部向西贝莜面村报销团队餐饮 ¥36,400.00，显著高于同类别日常消费上边缘。</div>
       </div>
-      <div class="alert-row">
-        <div class="alert-head"><span class="dot dot-high"></span><b>大额异常尖峰</b><span class="pill-high">高风险</span></div>
-        <div class="alert-summary">V2026-0180 团队餐饮 金额 36400.00 &gt; 上边缘 1764.79</div>
-        <div class="alert-meta">凭证：V2026-0180 · 行号：第181行</div>
+      <div class="alert-card" style="border-left-color:#D97706;" id="card-xsplit">
+        <div class="alert-head">
+          <div><span class="badge badge-med">中危</span> <b>跨日疑似拆单</b> <span class="trace-pill">凭证 V2026-0155、V2026-0160 · 第156行、第161行</span></div>
+          <b style="color:#D97706;">¥5,300.00</b>
+        </div>
+        <div style="font-size:13px;color:#334155;">销售部在连续 3 天内向飞书企业版拆分 2 笔报销，单笔均低于 5000 元审批线，合计 ¥5,300.00。</div>
       </div>
-      <h3 style="font-size:15px;margin:24px 0 10px;">隔离的脏数据明细（共 3 条）</h3>
+      <div class="alert-card" id="card-kw">
+        <div class="alert-head">
+          <div><span class="badge badge-high">高危</span> <b>摘要敏感词红旗</b> <span class="trace-pill">凭证 V2026-0142 · 第143行</span></div>
+          <b style="color:#E11D48;">¥920.00</b>
+        </div>
+        <div style="font-size:13px;color:#334155;">财务部报销摘要出现敏感词「口头批准、调账」（原备注：口头批准调账-临时招待），需人工核验原始附件。</div>
+      </div>
+
+      <div class="widget-head" style="margin-top:22px;margin-bottom:10px;">
+        <span class="widget-title">隔离的脏数据明细（3 条）</span>
+        <button class="btn-secondary" style="width:auto;padding:5px 12px;" onclick="alert('正式运行时点击导出 UTF-8-SIG 脏数据 CSV')">导出脏数据 CSV ↑</button>
+      </div>
       <table>
         <thead><tr><th>原始行号</th><th>凭证号</th><th>拦截原因</th></tr></thead>
         <tbody>
-          <tr><td>33</td><td>V2026-0032</td><td>金额缺失</td></tr>
-          <tr><td>105</td><td>V2026-0104</td><td>金额小于等于0: -168.50</td></tr>
-          <tr><td>172</td><td>V2026-0171</td><td>金额小于等于0: -520.00</td></tr>
+          <tr><td>31</td><td>V2026-0030</td><td>金额缺失</td></tr>
+          <tr><td>95</td><td>V2026-0094</td><td>金额小于等于0: -168.50</td></tr>
+          <tr><td>164</td><td>V2026-0163</td><td>金额小于等于0: -520.00</td></tr>
         </tbody>
       </table>
     </section>
 
-    <!-- Tab 3 -->
+    <!-- Tab 3: 原始流水核查 -->
+    <section id="tab-raw" class="tab-panel">
+      <div class="widget-head" style="margin-bottom:10px;">
+        <span class="widget-title">原始流水核查（统一语义配色：绿=合规正常 / 红黄=命中规则 / 中性灰=已降噪）</span>
+        <span class="widget-sub">抽样展示 197 笔合法流水</span>
+      </div>
+      <table>
+        <thead><tr><th>行号</th><th>凭证号</th><th>日期</th><th>部门</th><th>类别</th><th>供应商</th><th class="num">金额</th><th>备注</th><th>审计状态</th></tr></thead>
+        <tbody>
+          <tr><td>2</td><td>V2026-0001</td><td>2026-01-05</td><td>行政部</td><td>云与软件服务</td><td>阿里云计算</td><td class="num">¥1,240.50</td><td>办公软件订阅</td><td><span class="badge badge-clean">合规正常</span></td></tr>
+          <tr><td>53</td><td>V2026-0052</td><td>2026-01-22</td><td>行政部</td><td>办公用品</td><td>得力办公</td><td class="num">¥28,600.00</td><td>办公耗材批量采购</td><td><span class="badge badge-high">命中：大额异常尖峰</span></td></tr>
+          <tr><td>156</td><td>V2026-0155</td><td>2026-03-10</td><td>销售部</td><td>云与软件服务</td><td>飞书企业版</td><td class="num">¥2,700.00</td><td>销售团队协作席位增购-上期</td><td><span class="badge badge-med" id="raw-xsplit">命中：跨日疑似拆单</span></td></tr>
+          <tr><td>102</td><td>V2026-0101</td><td>2026-02-16</td><td>运营部</td><td>市内交通</td><td>高德打车</td><td class="num">¥380.00</td><td>跨区多次打车（低额噪音）</td><td><span class="badge badge-denoised" id="raw-denoised">已降噪（&lt; ¥500）</span></td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- Tab 4: AI 风险简报双栏核验台 -->
     <section id="tab-ai" class="tab-panel">
-      <div class="promo-card" style="padding:28px;">
-        <div class="promo-title" style="font-size:17px;">可溯源 <span class="promo-accent">AI 风险简报</span>（正式版支持实时调用）</div>
-        <div class="promo-desc" style="margin-top:8px;">
-          本文件是离线静态 HTML 预览页。配置好根目录 <code>.env</code> 中的 <code>LLM_API_KEY</code> 后，在真实运行版（<code>streamlit run frontend/app.py</code>）中点击「生成 AI 风险简报」，即可生成带凭证号与原始行号核验清单的完整中文报告。
+      <div class="ai-grid">
+        <div>
+          <div class="widget-head">
+            <span class="widget-title">管理层中文风险简报（双栏核验左栏）</span>
+            <span class="widget-sub">模型：deepseek-chat</span>
+          </div>
+          <div style="border:1px solid #E2E8F0;border-radius:10px;padding:16px;font-size:13.5px;line-height:1.7;color:#334155;">
+            <p><b>一、批次概况</b>：本批次共扫描 200 条记录，合法入库 197 笔（总额 ¥247,448.20），拦截脏数据 3 条，检出 18 项高信噪比风险告警（去重涉险金额 ¥135,755.33）。</p>
+            <p style="margin-top:10px;"><b>二、高危重点关注</b>：市场部团队餐饮大额尖峰 ¥36,400.00 [凭证 V2026-0174 / 第 175 行]、行政部办公用品大额尖峰 ¥28,600.00 [凭证 V2026-0052 / 第 53 行]，以及 5 组完全重复报销与 2 笔含「无票」「口头批准调账」摘要的单据。</p>
+          </div>
+        </div>
+        <div>
+          <div class="widget-head">
+            <span class="widget-title">确定性溯源证据清单（右栏）</span>
+            <span class="widget-sub">后端直出，不可篡改</span>
+          </div>
+          <div class="ev-card">
+            <div style="font-size:12.5px;font-weight:700;">大额异常尖峰</div>
+            <div style="font-size:12px;color:#334155;margin:3px 0;">V2026-0174 团队餐饮 ¥36,400.00 &gt; 上边缘</div>
+            <div style="font-size:11.5px;color:#1A56FF;font-family:monospace;">凭证：V2026-0174 · 行号：第175行</div>
+          </div>
+          <div class="ev-card">
+            <div style="font-size:12.5px;font-weight:700;">大额异常尖峰</div>
+            <div style="font-size:12px;color:#334155;margin:3px 0;">V2026-0052 办公用品 ¥28,600.00 &gt; 上边缘</div>
+            <div style="font-size:11.5px;color:#1A56FF;font-family:monospace;">凭证：V2026-0052 · 行号：第53行</div>
+          </div>
+          <div class="ev-card">
+            <div style="font-size:12.5px;font-weight:700;">摘要敏感词红旗</div>
+            <div style="font-size:12px;color:#334155;margin:3px 0;">财务部 ¥920.00 摘要命中【口头批准、调账】</div>
+            <div style="font-size:11.5px;color:#1A56FF;font-family:monospace;">凭证：V2026-0142 · 行号：第143行</div>
+          </div>
         </div>
       </div>
     </section>
   </main>
 
   <script>
-    function switchTab(tabId, navEl) {
+    function switchTab(tabId) {
       document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
       document.getElementById('tab-' + tabId).classList.add('active');
       document.querySelectorAll('.tab-btn').forEach(b => {
         b.classList.toggle('active', b.dataset.tab === tabId);
       });
-      if (navEl) {
-        document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
-        navEl.classList.add('active');
+    }
+
+    function recalc() {
+      const win = parseInt(document.getElementById('ctrl-win').value, 10);
+      const mat = parseInt(document.getElementById('ctrl-mat').value, 10);
+      const timeOn = document.getElementById('ctrl-time').checked;
+      const kwOn = document.getElementById('ctrl-kw').checked;
+
+      document.getElementById('val-win').textContent = win + ' 天';
+      document.getElementById('val-mat').textContent = '¥' + mat;
+
+      const dup = 5;
+      const out = mat >= 500 ? 4 : 5;
+      const kw = kwOn ? 2 : 0;
+      const split = win === 1 ? 2 : (win === 2 ? 3 : 4);
+      const timing = timeOn ? (mat >= 500 ? 3 : 5) : 0;
+
+      const high = dup + out + kw;
+      const med = split + timing;
+      const total = high + med;
+
+      document.getElementById('kpi-alerts').textContent = `${total} 项`;
+      document.getElementById('rule-total-sub').textContent = `共 ${total} 项`;
+      document.getElementById('tab2-count').textContent = `共 ${total} 项`;
+
+      const rows = [
+        { name: '重复报销', val: dup, cls: 'fill-high' },
+        { name: '大额异常尖峰', val: out, cls: 'fill-high' },
+        { name: '摘要敏感词红旗', val: kw, cls: 'fill-high' },
+        { name: win > 1 ? '跨日疑似拆单' : '同日疑似拆单', val: split, cls: 'fill-med' },
+        { name: '非工作日/期末', val: timing, cls: 'fill-med' },
+      ];
+      const maxV = Math.max(1, ...rows.map(r => r.val));
+      document.getElementById('rule-bars').innerHTML = rows.map(r => `
+        <div class="rule-bar-row">
+          <span>${r.name}</span>
+          <div class="rule-bar-track"><div class="rule-bar-fill ${r.cls}" style="width:${(r.val / maxV * 100).toFixed(1)}%"></div></div>
+          <span class="rule-bar-num">${r.val} 项</span>
+        </div>
+      `).join('');
+
+      document.getElementById('card-xsplit').style.display = win >= 3 ? 'block' : 'none';
+      document.getElementById('card-kw').style.display = kwOn ? 'block' : 'none';
+
+      const denoisedBadge = document.getElementById('raw-denoised');
+      if (mat >= 500) {
+        denoisedBadge.className = 'badge badge-denoised';
+        denoisedBadge.textContent = '已降噪（< ¥500）';
+      } else {
+        denoisedBadge.className = 'badge badge-high';
+        denoisedBadge.textContent = '命中：大额异常尖峰';
+      }
+
+      const xsplitBadge = document.getElementById('raw-xsplit');
+      if (win >= 3) {
+        xsplitBadge.className = 'badge badge-med';
+        xsplitBadge.textContent = '命中：跨日疑似拆单';
+      } else {
+        xsplitBadge.className = 'badge badge-clean';
+        xsplitBadge.textContent = '合规正常';
       }
     }
+
+    recalc();
   </script>
 </body>
 </html>

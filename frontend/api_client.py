@@ -85,13 +85,37 @@ class LedgerGuardAPIClient:
         """检查后端服务健康状态（超时 3 秒）。"""
         return self._request("GET", "/health", timeout=3.0)
 
-    def upload_audit_csv(self, filename: str, file_bytes: bytes) -> dict[str, Any]:
-        """上传报销流水 CSV 并触发清洗、审计与入库。"""
+    def upload_audit_csv(
+        self,
+        filename: str,
+        file_bytes: bytes,
+        split_window_days: int | None = None,
+        materiality_threshold: str | int | float | None = None,
+        enable_timing_rules: bool | None = None,
+        enable_keyword_rules: bool | None = None,
+    ) -> dict[str, Any]:
+        """上传报销流水 CSV 并触发清洗、审计与入库（可选透传 v2.1 规则参数）。"""
+        params: dict[str, Any] = {}
+        if split_window_days is not None:
+            params["split_window_days"] = int(split_window_days)
+        if materiality_threshold is not None:
+            params["materiality_threshold"] = str(materiality_threshold)
+        if enable_timing_rules is not None:
+            params["enable_timing_rules"] = bool(enable_timing_rules)
+        if enable_keyword_rules is not None:
+            params["enable_keyword_rules"] = bool(enable_keyword_rules)
+
+        request_kwargs: dict[str, Any] = {
+            "files": {"file": (filename, file_bytes, "text/csv")},
+        }
+        if params:
+            request_kwargs["params"] = params
+
         return self._request(
             "POST",
             "/api/v1/audit/upload",
             timeout=30.0,
-            files={"file": (filename, file_bytes, "text/csv")},
+            **request_kwargs,
         )
 
     def get_batch_summary(self, batch_id: int) -> dict[str, Any]:

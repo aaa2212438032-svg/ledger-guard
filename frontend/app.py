@@ -1,4 +1,4 @@
-"""LedgerGuard 财务审计工作台（极简白底 + 钴蓝 + 柔薰衣草紫 SaaS 风格）。"""
+"""LedgerGuard v2.1 财务审计工作台（极简纯白 SaaS + 真实数据架构 + 单一导航）。"""
 
 from __future__ import annotations
 
@@ -20,17 +20,26 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from frontend.api_client import APIClientError, DEFAULT_API_URL, LedgerGuardAPIClient
 from frontend.charts import (
+    build_alert_rule_bar_chart,
+    build_daily_trend_chart,
     build_department_bar_chart,
-    build_risk_heatmap_chart,
-    build_spend_trend_line_chart,
 )
 from frontend.demo_data import get_demo_csv_bytes
+from frontend.metrics import (
+    calculate_risk_exposure,
+    estimate_alert_amount,
+    extract_alert_row_numbers,
+    extract_alert_voucher_ids,
+    is_low_amount_denoised_candidate,
+)
 from frontend.styles import (
     get_custom_css,
     get_rule_meta,
     render_alert_card,
     render_empty_state,
     render_evidence_card,
+    render_kpi_card,
+    render_priority_risk_card,
 )
 
 st.set_page_config(
@@ -53,6 +62,9 @@ def _init_session_state() -> None:
         "dirty_records": [],
         "expenses": [],
         "ai_report": None,
+        "last_file_name": None,
+        "last_file_bytes": None,
+        "applied_params": None,
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -62,12 +74,15 @@ def _init_session_state() -> None:
 def _apply_upload_result(
     upload_res: dict[str, Any],
     summary_res: dict[str, Any],
-    expenses_res: dict[str, Any] | None = None,
+    expenses_res: dict[str, Any],
+    filename: str,
+    file_bytes: bytes,
+    params_snapshot: dict[str, Any],
 ) -> None:
     st.session_state["batch_id"] = upload_res["batch_id"]
     st.session_state["source_mode"] = "upload"
     st.session_state["upload_meta"] = {
-        "source_file": upload_res.get("source_file", "uploaded.csv"),
+        "source_file": upload_res.get("source_file", filename),
         "total_rows": int(upload_res.get("total_rows", 0)),
         "clean_rows": int(upload_res.get("clean_rows", 0)),
         "dirty_rows": int(upload_res.get("dirty_rows", 0)),
@@ -76,19 +91,23 @@ def _apply_upload_result(
     st.session_state["departments"] = summary_res.get("departments", [])
     st.session_state["alerts"] = upload_res.get("alerts", [])
     st.session_state["dirty_records"] = upload_res.get("dirty_records", [])
-    st.session_state["expenses"] = (expenses_res or {}).get("expenses", [])
+    st.session_state["expenses"] = expenses_res.get("expenses", [])
     st.session_state["ai_report"] = None
+    st.session_state["last_file_name"] = filename
+    st.session_state["last_file_bytes"] = file_bytes
+    st.session_state["applied_params"] = params_snapshot
 
 
 def _apply_history_result(
     batch_id: int,
     summary_res: dict[str, Any],
     alerts_res: dict[str, Any],
-    expenses_res: dict[str, Any] | None = None,
+    expenses_res: dict[str, Any],
 ) -> None:
     departments = summary_res.get("departments", [])
     alerts = alerts_res.get("alerts", [])
-    clean_total = sum(int(d.get("expense_count", 0)) for d in departments)
+    expenses = expenses_res.get("expenses", [])
+    clean_total = len(expenses) or sum(int(d.get("expense_count", 0)) for d in departments)
     st.session_state["batch_id"] = batch_id
     st.session_state["source_mode"] = "history"
     st.session_state["upload_meta"] = {
@@ -101,8 +120,31 @@ def _apply_history_result(
     st.session_state["departments"] = departments
     st.session_state["alerts"] = alerts
     st.session_state["dirty_records"] = []
-    st.session_state["expenses"] = (expenses_res or {}).get("expenses", [])
+    st.session_state["expenses"] = expenses
     st.session_state["ai_report"] = None
+    st.session_state["last_file_name"] = None
+    st.session_state["last_file_bytes"] = None
+    st.session_state["applied_params"] = None
+
+
+def _run_audit_upload(
+    client: LedgerGuardAPIClient,
+    filename: str,
+    file_bytes: bytes,
+    params: dict[str, Any],
+) -> None:
+    upload_res = client.upload_audit_csv(
+        filename,
+        file_bytes,
+        split_window_days=params["split_window_days"],
+        materiality_threshold=str(params["materiality_threshold"]),
+        enable_timing_rules=params["enable_timing_rules"],
+        enable_keyword_rules=params["enable_keyword_rules"],
+    )
+    bid = upload_res["batch_id"]
+    summary_res = client.get_batch_summary(bid)
+    expenses_res = client.get_batch_expenses(bid)
+    _apply_upload_result(upload_res, summary_res, expenses_res, filename, file_bytes, params)
 
 
 def _dirty_records_to_csv_bytes(dirty_records: list[dict[str, Any]]) -> bytes:
@@ -120,27 +162,16 @@ def _dirty_records_to_csv_bytes(dirty_records: list[dict[str, Any]]) -> bytes:
     return buf.getvalue().encode("utf-8-sig")
 
 
-def _extract_ref_texts(details: dict[str, Any]) -> tuple[str, str]:
-    if isinstance(details.get("voucher_ids"), list):
-        vouchers = "、".join(str(v) for v in details["voucher_ids"])
-    elif details.get("voucher_id"):
-        vouchers = str(details["voucher_id"])
-    else:
-        vouchers = "—"
-
-    if isinstance(details.get("row_numbers"), list):
-        rows = "、".join(f"第{r}行" for r in details["row_numbers"])
-    elif details.get("row_number") is not None:
-        rows = f"第{details['row_number']}行"
-    else:
-        rows = "—"
-    return vouchers, rows
+def _format_ref_texts(vouchers: list[str], rows: list[int]) -> tuple[str, str]:
+    v_txt = "、".join(vouchers) if vouchers else "—"
+    r_txt = "、".join(f"第{r}行" for r in rows) if rows else "—"
+    return v_txt, r_txt
 
 
 _init_session_state()
 
 # ==============================================================================
-# 左侧纯白导航栏（仿 OnTheGo 简洁结构）
+# 左侧控制栏（严禁重复页面导航！专职：1.数据接入 2.规则参数 3.部门筛选）
 # ==============================================================================
 with st.sidebar:
     st.markdown(
@@ -149,32 +180,18 @@ with st.sidebar:
             <span class="lg-brand-mark">LG</span>
             <div>
                 <div class="lg-brand-name">LedgerGuard</div>
-                <div class="lg-brand-sub">audit solution</div>
+                <div class="lg-brand-sub">财务审计风控工作台 · v2.1</div>
             </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    alert_total = len(st.session_state["alerts"])
-    dirty_total = len(st.session_state["dirty_records"])
-    alert_badge = f'<span class="lg-nav-count">{alert_total}</span>' if alert_total > 0 else ""
-    dirty_badge = f'<span class="lg-nav-count">{dirty_total}</span>' if dirty_total > 0 else ""
-    st.markdown(
-        f"""
-        <div class="lg-nav-item lg-nav-item-active"><span>审计分析</span></div>
-        <div class="lg-nav-item"><span>风险告警</span>{alert_badge}</div>
-        <div class="lg-nav-item"><span>脏数据隔离</span>{dirty_badge}</div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    st.markdown("<div style='height:0.6rem;'></div>", unsafe_allow_html=True)
     api_url_input = st.text_input(
         "后端服务地址",
         value=st.session_state["api_url"],
         label_visibility="collapsed",
-        help="FastAPI 服务地址",
+        help="FastAPI 后端服务地址",
     ).strip()
     st.session_state["api_url"] = api_url_input or DEFAULT_API_URL
     client = LedgerGuardAPIClient(base_url=st.session_state["api_url"])
@@ -183,96 +200,122 @@ with st.sidebar:
         health = client.check_health()
         version = html.escape(str(health.get("version", "unknown")))
         st.markdown(
-            f'<div style="margin-bottom:0.65rem;"><span class="lg-badge lg-badge-clean">● 在线 · v{version}</span></div>',
+            f'<div style="margin-bottom:0.65rem;"><span class="lg-badge lg-badge-clean">● 后端在线 · v{version}</span></div>',
             unsafe_allow_html=True,
         )
         backend_online = True
     except APIClientError:
         st.markdown(
-            '<div style="margin-bottom:0.4rem;"><span class="lg-badge lg-badge-high">● 服务离线</span></div>',
+            '<div style="margin-bottom:0.4rem;"><span class="lg-badge lg-badge-high">● 后端离线</span></div>',
             unsafe_allow_html=True,
         )
-        st.caption("请启动：`uvicorn src.api:app --reload`")
+        st.caption("请先启动：`uvicorn src.api:app --reload`")
         backend_online = False
 
+    # 1. 数据接入区
     st.divider()
-    st.caption("数据接入")
+    st.markdown("**1. 数据接入**")
     uploaded_file = st.file_uploader(
-        "上传报销流水 CSV",
+        "拖拽或选择报销流水 CSV",
         type=["csv"],
         label_visibility="collapsed",
     )
 
+    # 2. 审计规则与重要性参数区（默认折叠，保持左侧栏极致清爽）
+    with st.expander("审计规则与重要性参数", expanded=False):
+        split_window_days = st.slider(
+            "拆单滑动窗口（天）",
+            min_value=1,
+            max_value=7,
+            value=3,
+            help="1 天为同日拆单；3 天为连续 3 天内跨日拆单",
+        )
+        materiality_threshold = st.number_input(
+            "重要性水平门槛（元）",
+            min_value=0,
+            max_value=100000,
+            value=500,
+            step=100,
+            help="低于此金额的统计小尖峰与周末小额支出将被降噪过滤",
+        )
+        enable_timing_rules = st.checkbox("非工作日 / 期末突击检测", value=True)
+        enable_keyword_rules = st.checkbox("摘要敏感词红旗检测", value=True)
+
+    current_params = {
+        "split_window_days": int(split_window_days),
+        "materiality_threshold": int(materiality_threshold),
+        "enable_timing_rules": bool(enable_timing_rules),
+        "enable_keyword_rules": bool(enable_keyword_rules),
+    }
+    params_dirty = (
+        st.session_state["applied_params"] is not None
+        and st.session_state["applied_params"] != current_params
+        and st.session_state["last_file_bytes"] is not None
+    )
+
     if st.button("开始审计排查", type="primary", use_container_width=True, disabled=not backend_online):
         if uploaded_file is None:
-            st.warning("请先选择 `.csv` 文件，或点击「加载演示账单」。")
+            st.warning("请先上传 `.csv` 文件，或点击下方「一键体验演示账单」。")
         else:
             try:
-                with st.spinner("正在执行清洗与审计..."):
-                    upload_res = client.upload_audit_csv(uploaded_file.name, uploaded_file.getvalue())
-                    summary_res = client.get_batch_summary(upload_res["batch_id"])
-                    expenses_res = client.get_batch_expenses(upload_res["batch_id"])
-                    _apply_upload_result(upload_res, summary_res, expenses_res)
+                with st.spinner("正在执行清洗、审计与落库..."):
+                    _run_audit_upload(client, uploaded_file.name, uploaded_file.getvalue(), current_params)
             except APIClientError as exc:
                 st.error(exc.message)
 
-    if st.button("加载演示账单", type="secondary", use_container_width=True, disabled=not backend_online):
+    if st.button("一键体验演示账单", type="secondary", use_container_width=True, disabled=not backend_online):
         try:
             demo_name, demo_bytes = get_demo_csv_bytes()
-            with st.spinner("正在加载演示账单..."):
-                upload_res = client.upload_audit_csv(demo_name, demo_bytes)
-                summary_res = client.get_batch_summary(upload_res["batch_id"])
-                expenses_res = client.get_batch_expenses(upload_res["batch_id"])
-                _apply_upload_result(upload_res, summary_res, expenses_res)
+            with st.spinner("正在按当前参数排查演示账单..."):
+                _run_audit_upload(client, demo_name, demo_bytes, current_params)
         except APIClientError as exc:
             st.error(exc.message)
 
-    st.markdown("<div style='height:0.35rem;'></div>", unsafe_allow_html=True)
-    history_batch_id = st.number_input("历史批次号", min_value=1, step=1, value=1)
-    if st.button("加载历史批次", type="secondary", use_container_width=True, disabled=not backend_online):
-        try:
-            with st.spinner(f"查询批次 #{int(history_batch_id)}..."):
-                summary_res = client.get_batch_summary(int(history_batch_id))
-                alerts_res = client.get_batch_alerts(int(history_batch_id))
-                expenses_res = client.get_batch_expenses(int(history_batch_id))
-                _apply_history_result(int(history_batch_id), summary_res, alerts_res, expenses_res)
-        except APIClientError as exc:
-            st.error(exc.message)
+    if params_dirty:
+        st.info("参数已调整，点击下方或右上角「按新参数重跑」生效。")
+        if st.button("按新参数重跑当前账单", type="primary", use_container_width=True, disabled=not backend_online):
+            try:
+                with st.spinner("正在按新参数重跑审计..."):
+                    _run_audit_upload(
+                        client,
+                        st.session_state["last_file_name"],
+                        st.session_state["last_file_bytes"],
+                        current_params,
+                    )
+            except APIClientError as exc:
+                st.error(exc.message)
 
-    # 部门筛选
-    all_depts = [str(d.get("department", "")) for d in st.session_state["departments"] if d.get("department")]
+    with st.expander("加载历史批次（batch_id）", expanded=False):
+        history_batch_id = st.number_input("批次号", min_value=1, step=1, value=1)
+        if st.button("加载历史批次", type="secondary", use_container_width=True, disabled=not backend_online):
+            try:
+                with st.spinner(f"正在查询批次 #{int(history_batch_id)}..."):
+                    summary_res = client.get_batch_summary(int(history_batch_id))
+                    alerts_res = client.get_batch_alerts(int(history_batch_id))
+                    expenses_res = client.get_batch_expenses(int(history_batch_id))
+                    _apply_history_result(int(history_batch_id), summary_res, alerts_res, expenses_res)
+            except APIClientError as exc:
+                st.error(exc.message)
+
+    # 3. 部门筛选器
+    all_depts = [
+        str(d.get("department", ""))
+        for d in st.session_state["departments"]
+        if d.get("department")
+    ]
     selected_depts: list[str] = all_depts
     if all_depts:
         st.divider()
-        st.caption("部门筛选")
+        st.markdown("**3. 部门筛选**")
         selected_depts = st.multiselect(
-            "选择部门",
+            "选择要查看的部门",
             options=all_depts,
             default=all_depts,
             label_visibility="collapsed",
         )
 
-    # 底部洁净率进度条（仿 OnTheGo 左下角 Current sales 进度条）
-    meta_sb = st.session_state["upload_meta"]
-    sb_total = meta_sb.get("total_rows")
-    sb_clean = int(meta_sb.get("clean_rows") or 0)
-    if sb_total and sb_total > 0:
-        pct = min(100.0, (sb_clean / sb_total) * 100.0)
-        st.markdown(
-            f"""
-            <div class="lg-sidebar-progress">
-                <div class="lg-sidebar-progress-label">数据洁净率</div>
-                <div class="lg-sidebar-progress-val">{sb_clean} / {sb_total} <span>({pct:.1f}%)</span></div>
-                <div class="lg-progress-track">
-                    <div class="lg-progress-fill" style="width: {pct:.1f}%;"></div>
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
 # ==============================================================================
-# 主工作区
+# 主工作区（顶部 Tab 作为唯一视图导航）
 # ==============================================================================
 if st.session_state["batch_id"] is None:
     st.markdown(render_empty_state(), unsafe_allow_html=True)
@@ -281,328 +324,303 @@ if st.session_state["batch_id"] is None:
 batch_id: int = st.session_state["batch_id"]
 source_mode: str = st.session_state["source_mode"] or "upload"
 meta: dict[str, Any] = st.session_state["upload_meta"]
-departments_all: list[dict[str, Any]] = st.session_state["departments"]
 alerts_all: list[dict[str, Any]] = st.session_state["alerts"]
 dirty_records: list[dict[str, Any]] = st.session_state["dirty_records"]
+expenses_all: list[dict[str, Any]] = st.session_state["expenses"]
 
-departments_filtered = [
-    d for d in departments_all if str(d.get("department", "")) in selected_depts
-]
+if not expenses_all and backend_online:
+    try:
+        expenses_all = client.get_batch_expenses(batch_id).get("expenses", [])
+        st.session_state["expenses"] = expenses_all
+    except APIClientError:
+        expenses_all = []
+
+metrics = calculate_risk_exposure(
+    expenses=expenses_all,
+    alerts=alerts_all,
+    selected_departments=selected_depts if all_depts else None,
+)
+dept_breakdown: list[dict[str, Any]] = metrics["department_breakdown"]
+relevant_alerts: list[dict[str, Any]] = metrics["relevant_alerts"]
+flagged_rules_by_key: dict[str, list[tuple[str, str, str]]] = metrics["flagged_rules_by_key"]
+top_risks: list[dict[str, Any]] = metrics["top_priority_risks"]
 
 total_rows = meta.get("total_rows")
-clean_rows = int(meta.get("clean_rows") or 0)
+clean_rows = int(meta.get("clean_rows") or len(expenses_all))
 dirty_rows = meta.get("dirty_rows")
-clean_rate: float | None = (clean_rows / total_rows * 100.0) if (total_rows and total_rows > 0) else None
-total_amount_dec = sum(
-    (Decimal(str(d.get("total_amount", "0.00"))) for d in departments_filtered),
-    start=Decimal("0.00"),
-)
-avg_per_dept = (
-    total_amount_dec / Decimal(len(departments_filtered))
-    if departments_filtered
-    else Decimal("0.00")
-)
+clean_rate = (clean_rows / total_rows * 100.0) if (total_rows and total_rows > 0) else None
 
-# 顶部标题行（仿 Analytics + 右上角导出按钮）
-head_left, head_right = st.columns([4, 1.15])
+# 主区页头（干干净净只留主标题，删掉啰嗦小字）
+head_left, head_right = st.columns([3.0, 1.4])
 with head_left:
-    safe_file = html.escape(str(meta.get("source_file", "—")))
-    mode_text = "实时上传" if source_mode == "upload" else "历史追溯"
     st.markdown(
-        f"""
-        <div style="display:flex; align-items:baseline; gap:0.85rem; margin-bottom:0.2rem;">
-            <span class="lg-page-title">审计分析</span>
-            <span class="lg-page-meta">批次 #{batch_id} &nbsp;·&nbsp; {safe_file} &nbsp;·&nbsp; {mode_text}</span>
-        </div>
-        """,
+        f'<div class="lg-page-title" style="margin-bottom:0.4rem;">审计工作台 · 批次 #{batch_id}</div>',
         unsafe_allow_html=True,
     )
 with head_right:
-    if dirty_records:
-        st.download_button(
-            label="导出脏数据 CSV ↑",
-            data=_dirty_records_to_csv_bytes(dirty_records),
-            file_name=f"dirty_records_batch_{batch_id}.csv",
-            mime="text/csv",
-            use_container_width=True,
-        )
+    if params_dirty:
+        if st.button("按新参数重跑审计", type="primary", use_container_width=True, key="top_rerun"):
+            try:
+                with st.spinner("正在按新参数重跑审计..."):
+                    _run_audit_upload(
+                        client,
+                        st.session_state["last_file_name"],
+                        st.session_state["last_file_bytes"],
+                        current_params,
+                    )
+                st.rerun()
+            except APIClientError as exc:
+                st.error(exc.message)
+    else:
+        if st.button("生成 AI 风险简报", type="primary", use_container_width=True, key="top_gen_ai"):
+            try:
+                with st.spinner("正在调用大模型生成可溯源简报..."):
+                    st.session_state["ai_report"] = client.generate_batch_report(batch_id)
+                st.success("简报已生成，请切换至「AI 风险简报」页签查看。")
+            except APIClientError as exc:
+                st.warning(exc.message)
 
-tab_overview, tab_raw, tab_drilldown, tab_ai = st.tabs(
-    ["分析总览", "原始流水数据", "风险明细与脏数据", "AI 风险简报"]
+# 顶部 4 项无框极简指标（去边框、去彩点、去冗余小字）
+k1, k2, k3, k4 = st.columns(4, gap="medium")
+with k1:
+    st.markdown(
+        render_kpi_card(
+            "合法报销总额",
+            f"¥{metrics['total_amount']:,.2f}",
+            "",
+            accent_color="#1A56FF",
+        ),
+        unsafe_allow_html=True,
+    )
+with k2:
+    has_high = metrics["high_alert_count"] > 0
+    exp_color = "#E11D48" if has_high else ("#D97706" if metrics["risk_amount"] > 0 else "#059669")
+    st.markdown(
+        render_kpi_card(
+            "涉险金额（去重）",
+            f"¥{metrics['risk_amount']:,.2f}",
+            "",
+            accent_color=exp_color,
+            value_color=exp_color if metrics["risk_amount"] > 0 else "#0F172A",
+        ),
+        unsafe_allow_html=True,
+    )
+with k3:
+    alert_color = "#E11D48" if has_high else ("#D97706" if relevant_alerts else "#059669")
+    st.markdown(
+        render_kpi_card(
+            "命中风险告警",
+            f"{len(relevant_alerts)} 项",
+            "",
+            accent_color=alert_color,
+            value_color=alert_color if relevant_alerts else "#059669",
+        ),
+        unsafe_allow_html=True,
+    )
+with k4:
+    d_val = f"{dirty_rows} 条" if (dirty_rows is not None and clean_rate is not None) else "—"
+    d_col = "#059669" if dirty_rows == 0 else ("#D97706" if dirty_rows else "#64748B")
+    st.markdown(
+        render_kpi_card("脏数据隔离", d_val, "", accent_color=d_col, show_divider=False),
+        unsafe_allow_html=True,
+    )
+
+st.markdown('<div class="lg-panel-spacer"></div>', unsafe_allow_html=True)
+
+# 唯一视图导航：4 个清晰标签页
+tab_overview, tab_drilldown, tab_raw, tab_ai = st.tabs(
+    ["分析总览", "风险明细与脏数据", "原始流水核查", "AI 风险简报"]
 )
 
-# --- Tab 1: 仿 OnTheGo 三栏分析视图 + 下方两栏明细与 AI 快捷卡 ---
+# ==============================================================================
+# Tab 1: 分析总览（每行最多 2 栏，大留白、强焦点）
+# ==============================================================================
 with tab_overview:
-    st.markdown("<div style='height:0.5rem;'></div>", unsafe_allow_html=True)
-    col_left, col_mid, col_right = st.columns([1.08, 1.32, 1.05])
+    st.markdown("<div style='height:0.6rem;'></div>", unsafe_allow_html=True)
 
-    with col_left:
-        badge_html = (
-            f'<span class="lg-badge lg-badge-clean">{clean_rate:.1f}% 洁净</span>'
-            if clean_rate is not None
-            else f'<span class="lg-badge lg-badge-medium">{len(alerts_all)} 项告警</span>'
-        )
-        st.markdown(
-            f"""
-            <div class="lg-widget-head">
-                <span class="lg-widget-title">合法报销总额</span>
-                <span class="lg-widget-link">{len(departments_filtered)} 个部门</span>
-            </div>
-            <div class="lg-big-metric">
-                <span class="lg-big-metric-val">¥{total_amount_dec:,.2f}</span>
-                {badge_html}
-            </div>
-            <div class="lg-big-metric-sub">部门均值 ¥{avg_per_dept:,.2f} · 合法 {clean_rows} 笔</div>
-            """,
-            unsafe_allow_html=True,
-        )
-        st.plotly_chart(
-            build_spend_trend_line_chart(departments_filtered),
-            use_container_width=True,
-            theme=None,
-            config={"displayModeBar": False},
-        )
-
-    with col_mid:
+    # 第一视觉焦点（2 宽栏）：部门合规 vs 涉险柱图 + 5 类规则命中分布
+    row1_left, row1_right = st.columns([1.4, 1], gap="large")
+    with row1_left:
         st.markdown(
             """
             <div class="lg-widget-head">
-                <span class="lg-widget-title">部门支出</span>
-                <span style="font-size:0.74rem; color:#94A3B8;">
-                    <span style="color:#1A56FF;">■</span> 核心 &nbsp;
-                    <span style="color:#B4A5F8;">■</span> 浮动 &nbsp;
-                    --- 均值
-                </span>
+                <span class="lg-widget-title">各部门合规 vs. 涉险金额</span>
+                <span class="lg-widget-sub"><span style="color:#1A56FF;">■</span> 合规 &nbsp;&nbsp;<span style="color:#E11D48;">■</span> 涉险（去重）</span>
             </div>
             """,
             unsafe_allow_html=True,
         )
         st.plotly_chart(
-            build_department_bar_chart(departments_filtered),
+            build_department_bar_chart(dept_breakdown),
             use_container_width=True,
             theme=None,
             config={"displayModeBar": False},
         )
 
-    with col_right:
+    with row1_right:
         st.markdown(
             f"""
             <div class="lg-widget-head">
-                <span class="lg-widget-title">风险矩阵</span>
-                <span style="font-size:0.74rem; color:#94A3B8;">共 {len(alerts_all)} 项</span>
+                <span class="lg-widget-title">风险规则命中分布</span>
+                <span class="lg-widget-sub">共 {len(relevant_alerts)} 项</span>
             </div>
             """,
             unsafe_allow_html=True,
         )
         st.plotly_chart(
-            build_risk_heatmap_chart(departments_filtered, alerts_all),
+            build_alert_rule_bar_chart(relevant_alerts),
             use_container_width=True,
             theme=None,
             config={"displayModeBar": False},
         )
 
-    st.markdown("<div style='height:0.65rem;'></div>", unsafe_allow_html=True)
+    st.markdown('<div class="lg-panel-spacer"></div>', unsafe_allow_html=True)
 
-    # 下半区：左 部门/流水极简明细表 + 右 柔和 AI 简报入口卡
-    bottom_left, bottom_right = st.columns([1.85, 1])
-    with bottom_left:
+    # 第二视觉焦点（2 宽栏）：按日期时间走势图 + 高危待查优先队列 Top 3
+    row2_left, row2_right = st.columns([1.4, 1], gap="large")
+    with row2_left:
         st.markdown(
-            f"""
+            """
             <div class="lg-widget-head">
-                <span><span class="lg-widget-title">各部门汇总</span> <span style="font-size:0.78rem; color:#94A3B8; margin-left:0.5rem;">{len(departments_filtered)} departments</span></span>
-                <span class="lg-widget-link">精确到分</span>
+                <span class="lg-widget-title">按日期报销与涉险走势</span>
+                <span class="lg-widget-sub"><span style="color:#1A56FF;">—</span> 当日总额 &nbsp;&nbsp;<span style="color:#E11D48;">●</span> 涉险高点</span>
             </div>
             """,
             unsafe_allow_html=True,
         )
-        if departments_filtered:
-            grand_total = float(total_amount_dec) if total_amount_dec > 0 else 0.0
-            rows_data = []
-            for d in departments_filtered:
-                amt_str = str(d.get("total_amount", "0.00"))
-                share = (float(Decimal(amt_str)) / grand_total * 100.0) if grand_total > 0 else 0.0
-                rows_data.append(
-                    {
-                        "部门": d.get("department", ""),
-                        "笔数": int(d.get("expense_count", 0)),
-                        "总金额（元）": f"¥{amt_str}",
-                        "占比": round(share, 1),
-                    }
-                )
-            st.dataframe(
-                pd.DataFrame(rows_data),
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "部门": st.column_config.TextColumn("部门"),
-                    "笔数": st.column_config.NumberColumn("笔数", format="%d 笔"),
-                    "总金额（元）": st.column_config.TextColumn("总金额"),
-                    "占比": st.column_config.ProgressColumn("占比", format="%.1f%%", min_value=0, max_value=100),
-                },
-            )
+        st.plotly_chart(
+            build_daily_trend_chart(metrics["daily_trend"]),
+            use_container_width=True,
+            theme=None,
+            config={"displayModeBar": False},
+        )
+
+    with row2_right:
+        st.markdown(
+            '<div class="lg-widget-head"><span class="lg-widget-title">高危待查优先队列 Top 3</span><span class="lg-widget-sub">按风险等级与金额</span></div>',
+            unsafe_allow_html=True,
+        )
+        if not top_risks:
+            st.success("当前批次无高危待查项。")
         else:
-            st.info("请在左侧至少勾选一个部门。")
+            for item in top_risks:
+                v_txt, r_txt = _format_ref_texts(item["voucher_ids"], item["row_numbers"])
+                st.markdown(
+                    render_priority_risk_card(
+                        rule_label=item["rule_label"],
+                        severity=item["severity"],
+                        department=item["department"],
+                        vouchers_text=v_txt,
+                        rows_text=r_txt,
+                        amount_text=f"¥{item['amount']:,.2f}",
+                        summary=item["summary"],
+                    ),
+                    unsafe_allow_html=True,
+                )
 
-    with bottom_right:
-        dirty_text = f"{dirty_rows} 条" if dirty_rows is not None else "—"
-        st.markdown(
-            f"""
-            <div class="lg-widget-head">
-                <span class="lg-widget-title">审计简报</span>
-                <span class="lg-widget-link">可溯源</span>
-            </div>
-            <div class="lg-soft-promo">
-                <div class="lg-soft-promo-title">发现 <span class="lg-soft-promo-accent">{len(alerts_all)} 项</span> 风险告警</div>
-                <div class="lg-soft-promo-desc">
-                    本批次隔离脏数据 <b>{dirty_text}</b>。<br/>
-                    切换至顶部「AI 风险简报」标签页，即可基于确定性证据生成管理层中文报告。
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+    st.markdown('<div class="lg-panel-spacer"></div>', unsafe_allow_html=True)
 
-# --- Tab 2: 原始流水数据 ---
-with tab_raw:
-    raw_expenses: list[dict[str, Any]] = st.session_state.get("expenses", [])
-    # 构建命中告警的行号 -> 规则中文名映射，方便核查原始流水时一眼看出哪些行异常
-    flagged_row_map: dict[int, list[str]] = {}
-    for alert in alerts_all:
-        rule_label, _ = get_rule_meta(str(alert.get("rule_name", "")))
-        details = alert.get("details") or {}
-        if isinstance(details.get("row_numbers"), list):
-            for rn in details["row_numbers"]:
-                flagged_row_map.setdefault(int(rn), []).append(rule_label)
-        elif details.get("row_number") is not None:
-            flagged_row_map.setdefault(int(details["row_number"]), []).append(rule_label)
-
-    if not raw_expenses and backend_online:
-        try:
-            raw_expenses = client.get_batch_expenses(batch_id).get("expenses", [])
-            st.session_state["expenses"] = raw_expenses
-        except APIClientError:
-            raw_expenses = []
-
-    if not raw_expenses:
-        st.info("当前批次暂无可展示的合法原始流水（可尝试重新点击「加载演示账单」或「加载历史批次」）。")
-    else:
-        r_col1, r_col2, r_col3, r_col4 = st.columns([1.1, 1, 1.5, 1])
-        all_cats = ["全部类别"] + sorted({str(e.get("category", "")) for e in raw_expenses if e.get("category")})
-        with r_col1:
-            selected_cat = st.selectbox("费用类别", options=all_cats, key="raw_cat_filter")
-        with r_col2:
-            status_filter = st.selectbox("审计状态", options=["全部", "仅异常", "仅正常"], key="raw_status_filter")
-        with r_col3:
-            raw_kw = st.text_input("搜索凭证 / 供应商 / 备注", placeholder="例如：V2026-0016、携程、住宿", key="raw_kw").strip()
-
-        filtered_rows = []
-        for e in raw_expenses:
-            dept = str(e.get("department", ""))
-            if selected_depts and dept not in selected_depts:
-                continue
-            cat = str(e.get("category", ""))
-            if selected_cat != "全部类别" and cat != selected_cat:
-                continue
-            rn = int(e.get("row_number", 0))
-            hit_rules = sorted(set(flagged_row_map.get(rn, [])))
-            is_flagged = bool(hit_rules)
-            if status_filter == "仅异常" and not is_flagged:
-                continue
-            if status_filter == "仅正常" and is_flagged:
-                continue
-            if raw_kw:
-                haystack = f"{e.get('voucher_id', '')} {e.get('vendor', '')} {e.get('note', '')} {dept}".lower()
-                if raw_kw.lower() not in haystack:
-                    continue
-            filtered_rows.append(
+    # 底部全宽表：各部门费用与风险汇总（绝不挤压列宽）
+    st.markdown(
+        '<div class="lg-widget-head"><span class="lg-widget-title">各部门费用与风险汇总</span><span class="lg-widget-sub">涉险金额按凭证去重核算</span></div>',
+        unsafe_allow_html=True,
+    )
+    if dept_breakdown:
+        grand_total = float(metrics["total_amount"]) if metrics["total_amount"] > 0 else 0.0
+        table_rows = []
+        for d in dept_breakdown:
+            share = (float(d["total_amount"]) / grand_total * 100.0) if grand_total > 0 else 0.0
+            table_rows.append(
                 {
-                    "原始行号": rn,
-                    "凭证号": e.get("voucher_id", ""),
-                    "日期": e.get("expense_date", ""),
-                    "部门": dept,
-                    "费用类别": cat,
-                    "供应商": e.get("vendor", ""),
-                    "金额（元）": f"¥{e.get('amount', '0.00')}",
-                    "备注": e.get("note", ""),
-                    "审计状态": f"异常（{' / '.join(hit_rules)}）" if is_flagged else "正常",
+                    "部门": d["department"],
+                    "合法笔数": d["expense_count"],
+                    "合法总额": f"¥{d['total_amount']:,.2f}",
+                    "涉险金额（去重）": f"¥{d['risk_amount']:,.2f}",
+                    "告警数": d["alert_count"],
+                    "总额占比": round(share, 1),
                 }
             )
+        st.dataframe(
+            pd.DataFrame(table_rows),
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "合法笔数": st.column_config.NumberColumn("合法笔数", format="%d 笔"),
+                "告警数": st.column_config.NumberColumn("告警数", format="%d 项"),
+                "总额占比": st.column_config.ProgressColumn("总额占比", format="%.1f%%", min_value=0, max_value=100),
+            },
+        )
+    else:
+        st.info("当前筛选条件下暂无部门数据。")
 
-        with r_col4:
-            st.markdown("<div style='height:1.75rem;'></div>", unsafe_allow_html=True)
-            if filtered_rows:
-                buf = io.StringIO()
-                writer = csv.DictWriter(buf, fieldnames=list(filtered_rows[0].keys()))
-                writer.writeheader()
-                writer.writerows(filtered_rows)
-                st.download_button(
-                    label="导出当前流水 CSV ↑",
-                    data=buf.getvalue().encode("utf-8-sig"),
-                    file_name=f"expenses_batch_{batch_id}.csv",
-                    mime="text/csv",
-                    use_container_width=True,
-                )
-
-        st.caption(f"显示 {len(filtered_rows)} 笔 / 共 {len(raw_expenses)} 笔合法入库流水（与左侧部门筛选实时联动）")
-        if filtered_rows:
-            st.dataframe(
-                pd.DataFrame(filtered_rows),
-                use_container_width=True,
-                hide_index=True,
-                height=460,
-            )
-        else:
-            st.warning("当前筛选条件下没有匹配的原始流水。")
-
-# --- Tab 3: 风险明细与脏数据 ---
+# ==============================================================================
+# Tab 2: 风险明细与脏数据（强溯源卡片 + 脏数据 CSV 导出）
+# ==============================================================================
 with tab_drilldown:
-    f_col1, f_col2 = st.columns([1, 1.5])
+    expense_by_voucher = {str(e.get("voucher_id", "")): e for e in expenses_all if e.get("voucher_id")}
+    f1, f2 = st.columns([1, 1.6])
     rule_options = ["全部规则"] + sorted(
-        {get_rule_meta(str(a.get("rule_name", "")))[0] for a in alerts_all}
+        {get_rule_meta(str(a.get("rule_name", "")))[0] for a in relevant_alerts}
     )
-    with f_col1:
+    with f1:
         selected_rule_label = st.selectbox("按规则类型筛选", options=rule_options)
-    with f_col2:
-        keyword = st.text_input("按凭证号或摘要搜索", placeholder="例如：V2026-0016 或 携程").strip()
+    with f2:
+        keyword = st.text_input("按凭证号或摘要关键词搜索", placeholder="例如：V2026-0015、携程、无票").strip()
 
     filtered_alerts = []
-    for alert in alerts_all:
+    for alert in relevant_alerts:
         rule_label, severity = get_rule_meta(str(alert.get("rule_name", "")))
         if selected_rule_label != "全部规则" and rule_label != selected_rule_label:
             continue
-        details = alert.get("details") or {}
-        vouchers_text, rows_text = _extract_ref_texts(details)
+        vouchers = extract_alert_voucher_ids(alert)
+        rows = extract_alert_row_numbers(alert)
+        v_txt, r_txt = _format_ref_texts(vouchers, rows)
         if keyword:
-            haystack = f"{alert.get('summary', '')} {vouchers_text}".lower()
+            haystack = f"{alert.get('summary', '')} {v_txt}".lower()
             if keyword.lower() not in haystack:
                 continue
-        filtered_alerts.append((alert, rule_label, severity, vouchers_text, rows_text))
+        amt = estimate_alert_amount(alert, expense_by_voucher)
+        filtered_alerts.append((alert, rule_label, severity, v_txt, r_txt, amt))
 
-    st.caption(f"匹配 {len(filtered_alerts)} 项 / 共 {len(alerts_all)} 项")
+    st.caption(f"匹配 {len(filtered_alerts)} 项 / 共 {len(relevant_alerts)} 项风险告警")
     if not filtered_alerts:
         st.success("当前筛选条件下没有命中风险告警。")
     else:
-        for alert, rule_label, severity, vouchers_text, rows_text in filtered_alerts:
+        for alert, rule_label, severity, v_txt, r_txt, amt in filtered_alerts:
             st.markdown(
                 render_alert_card(
                     rule_label=rule_label,
                     severity=severity,
                     summary=str(alert.get("summary", "")),
-                    vouchers_text=vouchers_text,
-                    rows_text=rows_text,
+                    vouchers_text=v_txt,
+                    rows_text=r_txt,
+                    amount_text=f"¥{amt:,.2f}" if amt > 0 else "",
                 ),
                 unsafe_allow_html=True,
             )
-            with st.expander("查看原始告警明细", expanded=False):
+            with st.expander("查看结构化告警明细", expanded=False):
                 st.json(alert.get("details", {}))
 
-    st.markdown("<div style='height:1rem;'></div>", unsafe_allow_html=True)
-    st.markdown('<div class="lg-widget-title" style="margin-bottom:0.45rem;">隔离的脏数据</div>', unsafe_allow_html=True)
+    st.divider()
+    d_head, d_btn = st.columns([3.2, 1.1])
+    with d_head:
+        st.markdown(
+            f'<div class="lg-widget-title">隔离的脏数据明细（{len(dirty_records)} 条）</div>',
+            unsafe_allow_html=True,
+        )
     if source_mode == "history":
-        st.info("当前为历史批次追溯模式，不含本次上传瞬间的脏数据明细。")
+        st.info("当前为历史批次追溯模式，不包含本次上传瞬间的脏数据明细。")
     elif not dirty_records:
-        st.success("本批次所有记录均通过校验，无脏数据。")
+        st.success("本批次所有记录均通过数据体检，无脏数据被隔离。")
     else:
+        with d_btn:
+            st.download_button(
+                label="导出脏数据 CSV ↑",
+                data=_dirty_records_to_csv_bytes(dirty_records),
+                file_name=f"dirty_records_batch_{batch_id}.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
         dirty_df = pd.DataFrame(
             [
                 {
@@ -615,13 +633,131 @@ with tab_drilldown:
         )
         st.dataframe(dirty_df, use_container_width=True, hide_index=True)
 
-# --- Tab 3: AI 风险简报 ---
+# ==============================================================================
+# Tab 3: 原始流水核查（统一语义色：绿=合规正常、红/琥珀=命中规则、灰=已降噪）
+# ==============================================================================
+with tab_raw:
+    if not expenses_all:
+        st.info("当前批次暂无合法入库的原始流水。")
+    else:
+        applied_mat = Decimal(
+            str((st.session_state["applied_params"] or {}).get("materiality_threshold", 0))
+        )
+        applied_timing = bool(
+            (st.session_state["applied_params"] or {}).get("enable_timing_rules", False)
+        )
+        r1, r2, r3, r4 = st.columns([1.1, 1, 1.5, 1])
+        all_cats = ["全部类别"] + sorted(
+            {str(e.get("category", "")) for e in expenses_all if e.get("category")}
+        )
+        with r1:
+            selected_cat = st.selectbox("费用类别", options=all_cats, key="raw_cat")
+        with r2:
+            status_filter = st.selectbox(
+                "审计状态",
+                options=["全部", "仅风险命中", "仅已降噪", "仅合规正常"],
+                key="raw_status",
+            )
+        with r3:
+            raw_kw = st.text_input("搜索凭证 / 供应商 / 备注", placeholder="例如：V2026-0015、携程", key="raw_kw").strip()
+
+        raw_rows = []
+        raw_severities: list[str] = []
+        for e in expenses_all:
+            dept = str(e.get("department", ""))
+            if selected_depts and dept not in selected_depts:
+                continue
+            cat = str(e.get("category", ""))
+            if selected_cat != "全部类别" and cat != selected_cat:
+                continue
+            vid = str(e.get("voucher_id", ""))
+            rn = int(e.get("row_number", 0))
+            key = vid or f"row:{rn}"
+            hits = flagged_rules_by_key.get(key, [])
+
+            if hits:
+                labels = list(dict.fromkeys(h[1] for h in hits))
+                sev = "high" if any(h[2] == "high" for h in hits) else "medium"
+                status_text = f"命中：{' / '.join(labels)}"
+            elif is_low_amount_denoised_candidate(e, applied_mat, applied_timing):
+                sev = "denoised"
+                status_text = f"已降噪（< ¥{applied_mat}）"
+            else:
+                sev = "clean"
+                status_text = "合规正常"
+
+            if status_filter == "仅风险命中" and sev not in ("high", "medium"):
+                continue
+            if status_filter == "仅已降噪" and sev != "denoised":
+                continue
+            if status_filter == "仅合规正常" and sev != "clean":
+                continue
+            if raw_kw:
+                haystack = f"{vid} {e.get('vendor', '')} {e.get('note', '')} {dept}".lower()
+                if raw_kw.lower() not in haystack:
+                    continue
+
+            raw_rows.append(
+                {
+                    "原始行号": rn,
+                    "凭证号": vid,
+                    "日期": e.get("expense_date", ""),
+                    "部门": dept,
+                    "费用类别": cat,
+                    "供应商": e.get("vendor", ""),
+                    "金额（元）": f"¥{e.get('amount', '0.00')}",
+                    "备注": e.get("note", ""),
+                    "审计状态": status_text,
+                }
+            )
+            raw_severities.append(sev)
+
+        with r4:
+            st.markdown("<div style='height:1.72rem;'></div>", unsafe_allow_html=True)
+            if raw_rows:
+                buf = io.StringIO()
+                writer = csv.DictWriter(buf, fieldnames=list(raw_rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(raw_rows)
+                st.download_button(
+                    label="导出当前流水 CSV ↑",
+                    data=buf.getvalue().encode("utf-8-sig"),
+                    file_name=f"expenses_batch_{batch_id}.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
+
+        st.caption(f"显示 {len(raw_rows)} 笔 / 共 {len(expenses_all)} 笔合法入库流水")
+        if raw_rows:
+            df_raw = pd.DataFrame(raw_rows)
+
+            def _style_status_col(col: pd.Series) -> list[str]:
+                styles = []
+                for sev in raw_severities:
+                    if sev == "high":
+                        styles.append("color: #E11D48; background-color: #FFF1F2; font-weight: 600;")
+                    elif sev == "medium":
+                        styles.append("color: #D97706; background-color: #FFFBEB; font-weight: 600;")
+                    elif sev == "denoised":
+                        styles.append("color: #64748B; background-color: #F1F5F9; font-weight: 500;")
+                    else:
+                        styles.append("color: #059669; background-color: #ECFDF5; font-weight: 500;")
+                return styles
+
+            styled_df = df_raw.style.apply(_style_status_col, subset=["审计状态"])
+            st.dataframe(styled_df, use_container_width=True, hide_index=True, height=460)
+        else:
+            st.warning("当前筛选条件下没有匹配的原始流水。")
+
+# ==============================================================================
+# Tab 4: AI 风险简报（完整左右双栏核验台）
+# ==============================================================================
 with tab_ai:
-    a_col1, a_col2 = st.columns([1.4, 3.6])
-    with a_col1:
-        if st.button("生成 AI 风险简报", type="primary", use_container_width=True):
+    a1, a2 = st.columns([1.4, 3.6])
+    with a1:
+        if st.button("一键生成可溯源 AI 风险简报", type="primary", use_container_width=True, key="tab_gen_ai"):
             try:
-                with st.spinner("正在汇总确定性证据并生成简报..."):
+                with st.spinner("正在汇总确定性证据并调用大模型撰写管理层简报..."):
                     st.session_state["ai_report"] = client.generate_batch_report(batch_id)
             except APIClientError as exc:
                 if exc.status_code == 503:
@@ -635,27 +771,17 @@ with tab_ai:
                     st.error(exc.message)
 
     ai_report: dict[str, Any] | None = st.session_state["ai_report"]
-    with a_col2:
+    with a2:
         if ai_report is not None:
             st.download_button(
-                label="下载 Markdown 简报 ↑",
+                label="下载简报 (.md) ↑",
                 data=str(ai_report.get("report_markdown", "")).encode("utf-8"),
                 file_name=f"ledgerguard_report_batch_{batch_id}.md",
                 mime="text/markdown",
             )
 
     if ai_report is None:
-        st.markdown(
-            """
-            <div class="lg-soft-promo" style="margin-top:0.65rem; padding:1.8rem;">
-                <div class="lg-soft-promo-title">尚未生成本批次 <span class="lg-soft-promo-accent">AI 风险简报</span></div>
-                <div class="lg-soft-promo-desc">
-                    点击上方按钮后，左栏展示管理层中文简报，右栏同步锁定由后端确定性提取的凭证号与原始行号证据清单。
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+        st.info("点击「一键生成可溯源 AI 风险简报」后，左栏展示管理层中文简报，右栏固定展示后端确定性提取的凭证号与行号证据核验卡片。")
     else:
         rep_left, rep_right = st.columns([1.45, 1])
         with rep_left:
@@ -672,21 +798,23 @@ with tab_ai:
             st.markdown(str(ai_report.get("report_markdown", "")))
 
         with rep_right:
-            st.markdown('<div class="lg-widget-title" style="margin-bottom:0.5rem;">溯源证据清单</div>', unsafe_allow_html=True)
+            st.markdown('<div class="lg-widget-title" style="margin-bottom:0.5rem;">确定性溯源证据核验清单</div>', unsafe_allow_html=True)
             evidence_refs = ai_report.get("evidence_refs", [])
             if not evidence_refs:
                 st.success("本批次无异常告警，证据清单为空。")
             else:
                 for ref in evidence_refs:
                     rule_label, _ = get_rule_meta(str(ref.get("rule_name", "")))
-                    vouchers = "、".join(str(v) for v in ref.get("voucher_ids", [])) or "—"
-                    rows = "、".join(f"第{r}行" for r in ref.get("row_numbers", [])) or "—"
+                    v_txt, r_txt = _format_ref_texts(
+                        [str(v) for v in ref.get("voucher_ids", [])],
+                        [int(r) for r in ref.get("row_numbers", [])],
+                    )
                     st.markdown(
                         render_evidence_card(
                             rule_label=rule_label,
                             summary=str(ref.get("summary", "")),
-                            vouchers_text=vouchers,
-                            rows_text=rows,
+                            vouchers_text=v_txt,
+                            rows_text=r_txt,
                         ),
                         unsafe_allow_html=True,
                     )

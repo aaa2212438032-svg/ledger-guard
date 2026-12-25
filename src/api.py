@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import tempfile
 from contextlib import asynccontextmanager
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,9 @@ from src.reporter import generate_batch_report
 from src.rules import (
     detect_amount_outliers,
     detect_duplicate_claims,
+    detect_keyword_red_flags,
     detect_split_approvals,
+    detect_timing_anomalies,
 )
 from src.schemas import (
     AlertItem,
@@ -84,8 +87,10 @@ def _adapt_alerts_for_storage(
     duplicate_alerts: list[dict[str, Any]],
     split_alerts: list[dict[str, Any]],
     outlier_alerts: list[dict[str, Any]],
+    timing_alerts: list[dict[str, Any]] | None = None,
+    keyword_alerts: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """将 v0.1 规则函数输出的结构化告警适配为 storage.save_audit_run 所需格式。"""
+    """将规则函数输出的结构化告警适配为 storage.save_audit_run 所需格式。"""
     storage_alerts: list[dict[str, Any]] = []
 
     for alert in duplicate_alerts:
@@ -105,9 +110,11 @@ def _adapt_alerts_for_storage(
     for alert in split_alerts:
         grp = alert["group"]
         vouchers = "、".join(alert["voucher_ids"])
+        window_days = grp.get("window_days", 1)
+        rule_name = "split_approvals_window" if window_days > 1 else "split_approvals"
         storage_alerts.append(
             {
-                "rule_name": "split_approvals",
+                "rule_name": rule_name,
                 "summary": (
                     f"{grp['expense_date']} {grp['department']} {grp['vendor']} "
                     f"{alert['count']} 笔合计 {alert['total_amount']:.2f} >= {alert['threshold']:.2f}（{vouchers}）"
@@ -123,6 +130,32 @@ def _adapt_alerts_for_storage(
                 "summary": (
                     f"{alert['voucher_id']} {alert['category']} 金额 {alert['amount']:.2f} "
                     f"> 上边缘 {alert['upper_bound']:.2f}"
+                ),
+                "details": alert,
+            }
+        )
+
+    for alert in timing_alerts or []:
+        reason_text = "、".join(alert["reasons"])
+        storage_alerts.append(
+            {
+                "rule_name": "timing_anomalies",
+                "summary": (
+                    f"{alert['expense_date']} {alert['department']} {alert['voucher_id']} "
+                    f"金额 {alert['amount']:.2f}（{reason_text}）"
+                ),
+                "details": alert,
+            }
+        )
+
+    for alert in keyword_alerts or []:
+        kw_text = "、".join(alert["matched_keywords"])
+        storage_alerts.append(
+            {
+                "rule_name": "keyword_red_flags",
+                "summary": (
+                    f"{alert['voucher_id']} {alert['department']} 金额 {alert['amount']:.2f} "
+                    f"摘要命中敏感词【{kw_text}】（{alert['note']}）"
                 ),
                 "details": alert,
             }
@@ -144,9 +177,24 @@ def health_check() -> HealthResponse:
 )
 async def upload_and_audit_csv(
     file: UploadFile = File(...),
+    split_window_days: int = 1,
+    materiality_threshold: Decimal = Decimal("0"),
+    enable_timing_rules: bool = False,
+    enable_keyword_rules: bool = False,
     db_path: Path = Depends(get_db_path),
 ) -> UploadAuditResponse:
-    """上传报销流水 CSV，执行清洗、3 条审计规则排查并原子落库。"""
+    """上传报销流水 CSV，执行清洗、审计规则排查并原子落库（默认参数 100% 向后兼容 v0.3/v0.4）。"""
+    if split_window_days < 1 or split_window_days > 30:
+        raise HTTPException(
+            status_code=400,
+            detail="split_window_days 必须在 1 到 30 之间",
+        )
+    if materiality_threshold < 0:
+        raise HTTPException(
+            status_code=400,
+            detail="materiality_threshold 不能小于 0",
+        )
+
     filename = file.filename or ""
     if not filename.lower().endswith(".csv"):
         raise HTTPException(status_code=400, detail="仅支持上传 .csv 格式的文件")
@@ -173,10 +221,33 @@ async def upload_and_audit_csv(
             tmp_path.unlink(missing_ok=True)
 
     duplicate_alerts = detect_duplicate_claims(clean_records)
-    split_alerts = detect_split_approvals(clean_records)
-    outlier_alerts = detect_amount_outliers(clean_records)
+    split_alerts = detect_split_approvals(
+        clean_records,
+        window_days=split_window_days,
+    )
+    outlier_alerts = detect_amount_outliers(
+        clean_records,
+        materiality_threshold=materiality_threshold,
+    )
+    timing_alerts = (
+        detect_timing_anomalies(
+            clean_records,
+            materiality_threshold=materiality_threshold,
+        )
+        if enable_timing_rules
+        else []
+    )
+    keyword_alerts = (
+        detect_keyword_red_flags(clean_records)
+        if enable_keyword_rules
+        else []
+    )
     storage_alerts = _adapt_alerts_for_storage(
-        duplicate_alerts, split_alerts, outlier_alerts
+        duplicate_alerts,
+        split_alerts,
+        outlier_alerts,
+        timing_alerts=timing_alerts,
+        keyword_alerts=keyword_alerts,
     )
 
     init_db(db_path)
