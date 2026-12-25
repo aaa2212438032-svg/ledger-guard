@@ -133,3 +133,27 @@ class LedgerGuardAPIClient:
     def generate_batch_report(self, batch_id: int) -> dict[str, Any]:
         """调用大模型生成可溯源中文 Markdown 风险简报（超时 45 秒）。"""
         return self._request("POST", f"/api/v1/batches/{int(batch_id)}/report", timeout=45.0)
+
+    def upload_bank_reconciliation(
+        self,
+        batch_id: int,
+        filename: str,
+        file_bytes: bytes,
+        date_tolerance_days: int = 3,
+    ) -> dict[str, Any]:
+        """上传银行对账单 CSV 并执行指定批次的银企对账。"""
+        return self._request(
+            "POST",
+            f"/api/v1/batches/{int(batch_id)}/reconcile",
+            timeout=30.0,
+            files={"file": (filename, file_bytes, "text/csv")},
+            params={"date_tolerance_days": int(date_tolerance_days)},
+        )
+
+    def get_batch_reconciliation(self, batch_id: int) -> dict[str, Any]:
+        """查询指定批次已落库的银企对账汇总与明细。"""
+        return self._request(
+            "GET",
+            f"/api/v1/batches/{int(batch_id)}/reconciliation",
+            timeout=10.0,
+        )

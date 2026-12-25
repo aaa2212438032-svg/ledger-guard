@@ -22,6 +22,7 @@ from src.llm_client import (
     LLMServiceError,
     OpenAICompatibleLLMClient,
 )
+from src.reconciler import parse_bank_statements_csv, reconcile_ledger_and_bank
 from src.reporter import generate_batch_report
 from src.rules import (
     detect_amount_outliers,
@@ -41,16 +42,21 @@ from src.schemas import (
     EvidenceRef,
     ExpenseRecordItem,
     HealthResponse,
+    ReconciliationItem,
+    ReconciliationResponse,
+    ReconciliationSummary,
     UploadAuditResponse,
 )
 from src.storage import (
     batch_exists,
+    get_bank_reconciliation,
     get_batch,
     get_batch_alerts,
     get_batch_expenses,
     get_department_summary,
     init_db,
     save_audit_run,
+    save_bank_reconciliation,
 )
 
 APP_VERSION = "0.3.0"
@@ -405,3 +411,138 @@ def create_batch_report(
         evidence_refs=[EvidenceRef(**ref) for ref in report_data["evidence_refs"]],
         generated_at=report_data["generated_at"],
     )
+
+
+def _format_reconciliation_response(
+    data: dict[str, Any],
+    dirty_bank_rows: int = 0,
+) -> ReconciliationResponse:
+    summary = data["summary"]
+    return ReconciliationResponse(
+        batch_id=data["batch_id"],
+        summary=ReconciliationSummary(
+            book_total=f"{summary['book_total']:.2f}",
+            bank_total=f"{summary['bank_total']:.2f}",
+            net_diff=f"{summary['net_diff']:.2f}",
+            matched_count=summary["matched_count"],
+            matched_amount=f"{summary['matched_amount']:.2f}",
+            mismatch_count=summary["mismatch_count"],
+            book_only_count=summary["book_only_count"],
+            book_only_amount=f"{summary['book_only_amount']:.2f}",
+            bank_only_count=summary["bank_only_count"],
+            bank_only_amount=f"{summary['bank_only_amount']:.2f}",
+            match_rate=float(summary["match_rate"]),
+            is_balanced=bool(summary["is_balanced"]),
+            dirty_bank_rows=dirty_bank_rows,
+        ),
+        items=[
+            ReconciliationItem(
+                id=item["id"],
+                match_status=item["match_status"],
+                voucher_id=item["voucher_id"],
+                expense_date=item["expense_date"],
+                department=item["department"],
+                vendor=item["vendor"],
+                bank_tx_id=item["bank_tx_id"],
+                tx_date=item["tx_date"],
+                counterparty=item["counterparty"],
+                ref_voucher_id=item["ref_voucher_id"],
+                book_amount=f"{item['book_amount']:.2f}",
+                bank_amount=f"{item['bank_amount']:.2f}",
+                diff_amount=f"{item['diff_amount']:.2f}",
+                match_note=item["match_note"],
+            )
+            for item in data["items"]
+        ],
+    )
+
+
+@app.post(
+    "/api/v1/batches/{batch_id}/reconcile",
+    response_model=ReconciliationResponse,
+    tags=["银企对账"],
+)
+async def reconcile_batch_with_bank(
+    batch_id: int,
+    file: UploadFile = File(...),
+    date_tolerance_days: int = 3,
+    db_path: Path = Depends(get_db_path),
+) -> ReconciliationResponse:
+    """上传银行对账单 CSV，与指定批次的账面报销流水执行两轮 1 对 1 银企对账并落库。"""
+    if date_tolerance_days < 0 or date_tolerance_days > 15:
+        raise HTTPException(
+            status_code=400,
+            detail="date_tolerance_days 必须在 0 到 15 之间",
+        )
+
+    init_db(db_path)
+    if not batch_exists(db_path, batch_id):
+        raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
+
+    filename = file.filename or ""
+    if not filename.lower().endswith(".csv"):
+        raise HTTPException(status_code=400, detail="仅支持上传 .csv 格式的银行对账单")
+
+    raw_bytes = await file.read()
+    if not raw_bytes or not raw_bytes.strip():
+        raise HTTPException(status_code=400, detail="上传的银行对账单内容为空")
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as tmp_file:
+            tmp_file.write(raw_bytes)
+            tmp_path = Path(tmp_file.name)
+
+        try:
+            clean_bank_txs, dirty_bank_txs = parse_bank_statements_csv(tmp_path)
+        except UnicodeDecodeError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="银行对账单编码无法识别，请保存为 UTF-8 编码后重试",
+            ) from exc
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+    expenses = get_batch_expenses(db_path, batch_id)
+    recon_result = reconcile_ledger_and_bank(
+        expenses=expenses,
+        bank_txs=clean_bank_txs,
+        date_tolerance_days=date_tolerance_days,
+    )
+    save_bank_reconciliation(
+        db_path=db_path,
+        batch_id=batch_id,
+        clean_bank_txs=clean_bank_txs,
+        reconciliation_items=recon_result["items"],
+    )
+    saved = get_bank_reconciliation(db_path, batch_id)
+    if saved is None:
+        return _format_reconciliation_response(
+            {"batch_id": batch_id, "summary": recon_result["summary"], "items": []},
+            dirty_bank_rows=len(dirty_bank_txs),
+        )
+    return _format_reconciliation_response(saved, dirty_bank_rows=len(dirty_bank_txs))
+
+
+@app.get(
+    "/api/v1/batches/{batch_id}/reconciliation",
+    response_model=ReconciliationResponse,
+    tags=["银企对账"],
+)
+def read_batch_reconciliation(
+    batch_id: int,
+    db_path: Path = Depends(get_db_path),
+) -> ReconciliationResponse:
+    """查询指定批次已落库的银企对账汇总与明细（经原生 SQL LEFT JOIN 关联）。"""
+    init_db(db_path)
+    if not batch_exists(db_path, batch_id):
+        raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
+
+    saved = get_bank_reconciliation(db_path, batch_id)
+    if saved is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"批次 batch_id={batch_id} 尚未执行银企对账",
+        )
+    return _format_reconciliation_response(saved)

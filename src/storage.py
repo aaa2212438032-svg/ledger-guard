@@ -53,7 +53,7 @@ def get_connection(db_path: str | Path) -> sqlite3.Connection:
 
 
 def init_db(db_path: str | Path) -> None:
-    """幂等初始化 3 张关联表：import_batches、expenses、audit_alerts。"""
+    """幂等初始化 5 张关联表：import_batches、expenses、audit_alerts、bank_statements、reconciliation_results。"""
     conn = get_connection(db_path)
     try:
         with conn:
@@ -90,6 +90,36 @@ def init_db(db_path: str | Path) -> None:
                     details_json TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     FOREIGN KEY (batch_id) REFERENCES import_batches(id)
+                );
+
+                CREATE TABLE IF NOT EXISTS bank_statements (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    batch_id INTEGER NOT NULL,
+                    row_number INTEGER NOT NULL,
+                    bank_tx_id TEXT NOT NULL,
+                    tx_date TEXT NOT NULL,
+                    counterparty TEXT NOT NULL,
+                    amount_cents INTEGER NOT NULL,
+                    ref_voucher_id TEXT NOT NULL,
+                    memo TEXT NOT NULL,
+                    uploaded_at TEXT NOT NULL,
+                    FOREIGN KEY (batch_id) REFERENCES import_batches(id)
+                );
+
+                CREATE TABLE IF NOT EXISTS reconciliation_results (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    batch_id INTEGER NOT NULL,
+                    match_status TEXT NOT NULL,
+                    expense_id INTEGER NULL,
+                    bank_statement_id INTEGER NULL,
+                    book_amount_cents INTEGER NOT NULL,
+                    bank_amount_cents INTEGER NOT NULL,
+                    diff_cents INTEGER NOT NULL,
+                    match_note TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (batch_id) REFERENCES import_batches(id),
+                    FOREIGN KEY (expense_id) REFERENCES expenses(id),
+                    FOREIGN KEY (bank_statement_id) REFERENCES bank_statements(id)
                 );
                 """
             )
@@ -280,7 +310,7 @@ def get_batch_expenses(db_path: str | Path, batch_id: int) -> list[dict[str, Any
         rows = conn.execute(
             """
             SELECT
-                row_number, voucher_id, expense_date, department,
+                id, row_number, voucher_id, expense_date, department,
                 category, vendor, amount_cents, note
             FROM expenses
             WHERE batch_id = ?
@@ -290,6 +320,7 @@ def get_batch_expenses(db_path: str | Path, batch_id: int) -> list[dict[str, Any
         ).fetchall()
         return [
             {
+                "id": int(row["id"]),
                 "row_number": int(row["row_number"]),
                 "voucher_id": row["voucher_id"],
                 "expense_date": row["expense_date"],
@@ -302,5 +333,250 @@ def get_batch_expenses(db_path: str | Path, batch_id: int) -> list[dict[str, Any
             }
             for row in rows
         ]
+    finally:
+        conn.close()
+
+
+def save_bank_reconciliation(
+    db_path: str | Path,
+    batch_id: int,
+    clean_bank_txs: list[dict[str, Any]],
+    reconciliation_items: list[dict[str, Any]],
+) -> None:
+    """在同一事务内幂等覆写指定批次的银行流水与银企对账结果（全部使用 ? 参数化）。"""
+    now_iso = _utc_now_iso()
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            # 先删子表再删父表，严格遵守外键约束并实现同批次重跑幂等覆盖
+            conn.execute(
+                "DELETE FROM reconciliation_results WHERE batch_id = ?",
+                (batch_id,),
+            )
+            conn.execute(
+                "DELETE FROM bank_statements WHERE batch_id = ?",
+                (batch_id,),
+            )
+
+            bank_id_by_index: dict[int, int] = {}
+            bank_id_by_tx_id: dict[str, int] = {}
+            for idx, tx in enumerate(clean_bank_txs):
+                amt_cents = (
+                    int(tx["amount_cents"])
+                    if "amount_cents" in tx and tx["amount_cents"] is not None
+                    else yuan_to_cents(tx["amount"])
+                )
+                cur = conn.execute(
+                    """
+                    INSERT INTO bank_statements (
+                        batch_id, row_number, bank_tx_id, tx_date,
+                        counterparty, amount_cents, ref_voucher_id, memo, uploaded_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        batch_id,
+                        int(tx.get("row_number", idx + 2)),
+                        str(tx["bank_tx_id"]),
+                        str(tx["tx_date"]),
+                        str(tx["counterparty"]),
+                        amt_cents,
+                        str(tx.get("ref_voucher_id", "")),
+                        str(tx.get("memo", "")),
+                        now_iso,
+                    ),
+                )
+                inserted_id = int(cur.lastrowid)
+                bank_id_by_index[idx] = inserted_id
+                bank_id_by_tx_id[str(tx["bank_tx_id"])] = inserted_id
+
+            result_params: list[tuple[Any, ...]] = []
+            for item in reconciliation_items:
+                expense_id = item.get("expense_id")
+                if expense_id is not None:
+                    expense_id = int(expense_id)
+
+                bank_statement_id = item.get("bank_statement_id")
+                if bank_statement_id is None and item.get("bank_tx_index") is not None:
+                    bank_statement_id = bank_id_by_index.get(int(item["bank_tx_index"]))
+                if bank_statement_id is None and item.get("bank_tx_id"):
+                    bank_statement_id = bank_id_by_tx_id.get(str(item["bank_tx_id"]))
+                if bank_statement_id is not None:
+                    bank_statement_id = int(bank_statement_id)
+
+                result_params.append(
+                    (
+                        batch_id,
+                        str(item["match_status"]),
+                        expense_id,
+                        bank_statement_id,
+                        int(item["book_amount_cents"]),
+                        int(item["bank_amount_cents"]),
+                        int(item["diff_cents"]),
+                        str(item["match_note"]),
+                        now_iso,
+                    )
+                )
+
+            if result_params:
+                conn.executemany(
+                    """
+                    INSERT INTO reconciliation_results (
+                        batch_id, match_status, expense_id, bank_statement_id,
+                        book_amount_cents, bank_amount_cents, diff_cents, match_note, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    result_params,
+                )
+    finally:
+        conn.close()
+
+
+def get_bank_reconciliation(db_path: str | Path, batch_id: int) -> dict[str, Any] | None:
+    """使用原生 SQL LEFT JOIN 关联查询指定批次的银企对账汇总与明细，未对账则返回 None。"""
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT
+                r.id,
+                r.batch_id,
+                r.match_status,
+                r.expense_id,
+                r.bank_statement_id,
+                r.book_amount_cents,
+                r.bank_amount_cents,
+                r.diff_cents,
+                r.match_note,
+                r.created_at,
+                e.row_number AS expense_row_number,
+                e.voucher_id,
+                e.expense_date,
+                e.department,
+                e.vendor,
+                b.row_number AS bank_row_number,
+                b.bank_tx_id,
+                b.tx_date,
+                b.counterparty,
+                b.ref_voucher_id,
+                b.memo AS bank_memo
+            FROM reconciliation_results r
+            LEFT JOIN expenses e ON r.expense_id = e.id
+            LEFT JOIN bank_statements b ON r.bank_statement_id = b.id
+            WHERE r.batch_id = ?
+            ORDER BY
+                CASE r.match_status
+                    WHEN 'AMOUNT_MISMATCH' THEN 1
+                    WHEN 'BOOK_ONLY' THEN 2
+                    WHEN 'BANK_ONLY' THEN 3
+                    ELSE 4
+                END,
+                r.id ASC
+            """,
+            (batch_id,),
+        ).fetchall()
+
+        if not rows:
+            return None
+
+        items: list[dict[str, Any]] = []
+        book_total_cents = 0
+        bank_total_cents = 0
+        matched_count = 0
+        matched_amount_cents = 0
+        mismatch_count = 0
+        mismatch_book_cents = 0
+        mismatch_bank_cents = 0
+        book_only_count = 0
+        book_only_amount_cents = 0
+        bank_only_count = 0
+        bank_only_amount_cents = 0
+        total_book_records = 0
+
+        for row in rows:
+            status = str(row["match_status"])
+            book_c = int(row["book_amount_cents"])
+            bank_c = int(row["bank_amount_cents"])
+            diff_c = int(row["diff_cents"])
+
+            book_total_cents += book_c
+            bank_total_cents += bank_c
+
+            if status == "MATCHED":
+                matched_count += 1
+                matched_amount_cents += book_c
+                total_book_records += 1
+            elif status == "AMOUNT_MISMATCH":
+                mismatch_count += 1
+                mismatch_book_cents += book_c
+                mismatch_bank_cents += bank_c
+                total_book_records += 1
+            elif status == "BOOK_ONLY":
+                book_only_count += 1
+                book_only_amount_cents += book_c
+                total_book_records += 1
+            elif status == "BANK_ONLY":
+                bank_only_count += 1
+                bank_only_amount_cents += bank_c
+
+            items.append(
+                {
+                    "id": int(row["id"]),
+                    "batch_id": int(row["batch_id"]),
+                    "match_status": status,
+                    "expense_id": int(row["expense_id"]) if row["expense_id"] is not None else None,
+                    "bank_statement_id": (
+                        int(row["bank_statement_id"]) if row["bank_statement_id"] is not None else None
+                    ),
+                    "voucher_id": row["voucher_id"],
+                    "expense_date": row["expense_date"],
+                    "department": row["department"],
+                    "vendor": row["vendor"],
+                    "bank_tx_id": row["bank_tx_id"],
+                    "tx_date": row["tx_date"],
+                    "counterparty": row["counterparty"],
+                    "ref_voucher_id": row["ref_voucher_id"],
+                    "book_amount_cents": book_c,
+                    "book_amount": cents_to_yuan(book_c),
+                    "bank_amount_cents": bank_c,
+                    "bank_amount": cents_to_yuan(bank_c),
+                    "diff_cents": diff_c,
+                    "diff_amount": cents_to_yuan(diff_c),
+                    "match_note": row["match_note"],
+                    "created_at": row["created_at"],
+                }
+            )
+
+        net_diff_cents = book_total_cents - bank_total_cents
+        book_ok = (matched_amount_cents + mismatch_book_cents + book_only_amount_cents) == book_total_cents
+        bank_ok = (matched_amount_cents + mismatch_bank_cents + bank_only_amount_cents) == bank_total_cents
+        diff_ok = sum(it["diff_cents"] for it in items) == net_diff_cents
+        match_rate = round(matched_count / total_book_records * 100.0, 2) if total_book_records > 0 else 0.0
+
+        summary = {
+            "book_total_cents": book_total_cents,
+            "book_total": cents_to_yuan(book_total_cents),
+            "bank_total_cents": bank_total_cents,
+            "bank_total": cents_to_yuan(bank_total_cents),
+            "net_diff_cents": net_diff_cents,
+            "net_diff": cents_to_yuan(net_diff_cents),
+            "matched_count": matched_count,
+            "matched_amount_cents": matched_amount_cents,
+            "matched_amount": cents_to_yuan(matched_amount_cents),
+            "mismatch_count": mismatch_count,
+            "book_only_count": book_only_count,
+            "book_only_amount_cents": book_only_amount_cents,
+            "book_only_amount": cents_to_yuan(book_only_amount_cents),
+            "bank_only_count": bank_only_count,
+            "bank_only_amount_cents": bank_only_amount_cents,
+            "bank_only_amount": cents_to_yuan(bank_only_amount_cents),
+            "match_rate": match_rate,
+            "is_balanced": bool(book_ok and bank_ok and diff_ok),
+        }
+
+        return {
+            "batch_id": batch_id,
+            "summary": summary,
+            "items": items,
+        }
     finally:
         conn.close()

@@ -116,3 +116,48 @@ class BatchExpensesResponse(BaseModel):
     batch_id: int
     expense_count: int
     expenses: list[ExpenseRecordItem]
+
+
+class ReconciliationSummary(BaseModel):
+    """银企对账汇总与财务勾稽恒等式结果（金额均为精确字符串）。"""
+
+    book_total: str = Field(..., description="账面合法报销总额")
+    bank_total: str = Field(..., description="银行流水实付总额")
+    net_diff: str = Field(..., description="账银净差额（book_total - bank_total）")
+    matched_count: int
+    matched_amount: str
+    mismatch_count: int
+    book_only_count: int
+    book_only_amount: str
+    bank_only_count: int
+    bank_only_amount: str
+    match_rate: float
+    is_balanced: bool
+    dirty_bank_rows: int = 0
+
+
+class ReconciliationItem(BaseModel):
+    """单条银企对账核对明细（经原生 SQL LEFT JOIN 关联）。"""
+
+    id: int
+    match_status: str
+    voucher_id: str | None = None
+    expense_date: str | None = None
+    department: str | None = None
+    vendor: str | None = None
+    bank_tx_id: str | None = None
+    tx_date: str | None = None
+    counterparty: str | None = None
+    ref_voucher_id: str | None = None
+    book_amount: str
+    bank_amount: str
+    diff_amount: str
+    match_note: str
+
+
+class ReconciliationResponse(BaseModel):
+    """银企对账完整响应（含汇总统计与逐条明细）。"""
+
+    batch_id: int
+    summary: ReconciliationSummary
+    items: list[ReconciliationItem]

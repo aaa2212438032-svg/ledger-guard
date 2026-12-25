@@ -24,7 +24,7 @@ from frontend.charts import (
     build_daily_trend_chart,
     build_department_bar_chart,
 )
-from frontend.demo_data import get_demo_csv_bytes
+from frontend.demo_data import get_demo_bank_csv_bytes, get_demo_csv_bytes
 from frontend.metrics import (
     calculate_risk_exposure,
     estimate_alert_amount,
@@ -62,6 +62,7 @@ def _init_session_state() -> None:
         "dirty_records": [],
         "expenses": [],
         "ai_report": None,
+        "reconciliation": None,
         "last_file_name": None,
         "last_file_bytes": None,
         "applied_params": None,
@@ -93,6 +94,7 @@ def _apply_upload_result(
     st.session_state["dirty_records"] = upload_res.get("dirty_records", [])
     st.session_state["expenses"] = expenses_res.get("expenses", [])
     st.session_state["ai_report"] = None
+    st.session_state["reconciliation"] = None
     st.session_state["last_file_name"] = filename
     st.session_state["last_file_bytes"] = file_bytes
     st.session_state["applied_params"] = params_snapshot
@@ -122,6 +124,7 @@ def _apply_history_result(
     st.session_state["dirty_records"] = []
     st.session_state["expenses"] = expenses
     st.session_state["ai_report"] = None
+    st.session_state["reconciliation"] = None
     st.session_state["last_file_name"] = None
     st.session_state["last_file_bytes"] = None
     st.session_state["applied_params"] = None
@@ -180,7 +183,7 @@ with st.sidebar:
             <span class="lg-brand-mark">LG</span>
             <div>
                 <div class="lg-brand-name">LedgerGuard</div>
-                <div class="lg-brand-sub">财务审计风控工作台 · v2.1</div>
+                <div class="lg-brand-sub">财务审计风控工作台 · v2.2</div>
             </div>
         </div>
         """,
@@ -427,9 +430,9 @@ with k4:
 
 st.markdown('<div class="lg-panel-spacer"></div>', unsafe_allow_html=True)
 
-# 唯一视图导航：4 个清晰标签页
-tab_overview, tab_drilldown, tab_raw, tab_ai = st.tabs(
-    ["分析总览", "风险明细与脏数据", "原始流水核查", "AI 风险简报"]
+# 唯一视图导航：5 个清晰标签页
+tab_overview, tab_drilldown, tab_raw, tab_ai, tab_recon = st.tabs(
+    ["分析总览", "风险明细与脏数据", "原始流水核查", "AI 风险简报", "银企对账"]
 )
 
 # ==============================================================================
@@ -818,3 +821,220 @@ with tab_ai:
                         ),
                         unsafe_allow_html=True,
                     )
+
+# ==============================================================================
+# Tab 5: 银企对账（多表交叉印证：凭证号强匹配 + T+N 容差 1 对 1 核销）
+# ==============================================================================
+with tab_recon:
+    st.markdown("<div style='height:0.5rem;'></div>", unsafe_allow_html=True)
+
+    # 若加载的是历史批次且尚未缓存对账结果，尝试静默拉取已落库记录
+    if st.session_state["reconciliation"] is None and source_mode == "history" and backend_online:
+        try:
+            st.session_state["reconciliation"] = client.get_batch_reconciliation(batch_id)
+        except APIClientError:
+            pass
+
+    rc1, rc2, rc3, rc4 = st.columns([2.1, 0.9, 1.0, 1.2], gap="medium")
+    with rc1:
+        bank_file = st.file_uploader(
+            "上传银行对账单 CSV",
+            type=["csv"],
+            key="bank_csv_uploader",
+        )
+    with rc2:
+        tolerance_days = st.number_input(
+            "清算容差（天）",
+            min_value=0,
+            max_value=15,
+            value=3,
+            step=1,
+            key="bank_tolerance_days",
+        )
+    with rc3:
+        st.markdown("<div style='height:1.72rem;'></div>", unsafe_allow_html=True)
+        run_recon_btn = st.button(
+            "开始银企对账",
+            type="primary",
+            use_container_width=True,
+            disabled=not backend_online,
+            key="btn_run_recon",
+        )
+    with rc4:
+        st.markdown("<div style='height:1.72rem;'></div>", unsafe_allow_html=True)
+        demo_recon_btn = st.button(
+            "一键载入演示银行流水",
+            type="secondary",
+            use_container_width=True,
+            disabled=not backend_online,
+            key="btn_demo_recon",
+        )
+
+    if run_recon_btn:
+        if bank_file is None:
+            st.warning("请先上传银行对账单 `.csv` 文件，或点击「一键载入演示银行流水」。")
+        else:
+            try:
+                with st.spinner("正在执行两轮 1 对 1 银企核销与恒等式校验..."):
+                    st.session_state["reconciliation"] = client.upload_bank_reconciliation(
+                        batch_id=batch_id,
+                        filename=bank_file.name,
+                        file_bytes=bank_file.getvalue(),
+                        date_tolerance_days=int(tolerance_days),
+                    )
+            except APIClientError as exc:
+                st.error(exc.message)
+
+    if demo_recon_btn:
+        try:
+            demo_bank_name, demo_bank_bytes = get_demo_bank_csv_bytes()
+            with st.spinner("正在载入配套演示银行流水并执行银企对账..."):
+                st.session_state["reconciliation"] = client.upload_bank_reconciliation(
+                    batch_id=batch_id,
+                    filename=demo_bank_name,
+                    file_bytes=demo_bank_bytes,
+                    date_tolerance_days=int(tolerance_days),
+                )
+        except APIClientError as exc:
+            st.error(exc.message)
+
+    recon_data: dict[str, Any] | None = st.session_state["reconciliation"]
+    if recon_data is None:
+        st.info("上传外部银行对账单 CSV 或点击「一键载入演示银行流水」，即可与当前批次账面报销进行 1 对 1 交叉核销。")
+    else:
+        r_sum = recon_data.get("summary", {})
+        r_items = recon_data.get("items", [])
+
+        book_total_dec = Decimal(str(r_sum.get("book_total", "0.00")))
+        bank_total_dec = Decimal(str(r_sum.get("bank_total", "0.00")))
+        net_diff_dec = Decimal(str(r_sum.get("net_diff", "0.00")))
+        matched_cnt = int(r_sum.get("matched_count", 0))
+        mismatch_cnt = int(r_sum.get("mismatch_count", 0))
+        book_only_cnt = int(r_sum.get("book_only_count", 0))
+        bank_only_cnt = int(r_sum.get("bank_only_count", 0))
+        match_rate = float(r_sum.get("match_rate", 0.0))
+        diff_total_cnt = mismatch_cnt + book_only_cnt + bank_only_cnt
+
+        st.markdown("<div style='height:0.6rem;'></div>", unsafe_allow_html=True)
+        rk1, rk2, rk3, rk4 = st.columns(4, gap="medium")
+        with rk1:
+            st.markdown(
+                render_kpi_card("账面报销总额", f"¥{book_total_dec:,.2f}", "", accent_color="#1A56FF"),
+                unsafe_allow_html=True,
+            )
+        with rk2:
+            st.markdown(
+                render_kpi_card("银行实付总额", f"¥{bank_total_dec:,.2f}", "", accent_color="#0F172A"),
+                unsafe_allow_html=True,
+            )
+        with rk3:
+            rate_color = "#059669" if match_rate >= 95.0 else ("#D97706" if match_rate >= 80.0 else "#E11D48")
+            st.markdown(
+                render_kpi_card(
+                    "勾稽一致率",
+                    f"{match_rate:.1f}%",
+                    "",
+                    accent_color=rate_color,
+                    value_color=rate_color,
+                ),
+                unsafe_allow_html=True,
+            )
+        with rk4:
+            diff_color = "#E11D48" if (mismatch_cnt > 0 or book_only_cnt > 0) else ("#D97706" if bank_only_cnt > 0 else "#059669")
+            st.markdown(
+                render_kpi_card(
+                    "差异总项数",
+                    f"{diff_total_cnt} 项",
+                    "",
+                    accent_color=diff_color,
+                    value_color=diff_color,
+                    show_divider=False,
+                ),
+                unsafe_allow_html=True,
+            )
+
+        balance_text = "恒等式平衡校验通过" if r_sum.get("is_balanced") else "恒等式异常"
+        st.caption(
+            f"勾稽笔数：{matched_cnt} 笔 ｜ 金额不符：{mismatch_cnt} 项 ｜ 有账无银：{book_only_cnt} 项 ｜ "
+            f"有银无账：{bank_only_cnt} 项 ｜ 账银净差额：¥{net_diff_dec:,.2f} ｜ {balance_text}"
+        )
+
+        st.markdown("<div style='height:0.4rem;'></div>", unsafe_allow_html=True)
+        status_label_map = {
+            "MATCHED": "完全勾稽",
+            "AMOUNT_MISMATCH": "金额不符",
+            "BOOK_ONLY": "有账无银",
+            "BANK_ONLY": "有银无账",
+        }
+        rf1, rf2 = st.columns([1.2, 2.0])
+        with rf1:
+            recon_filter = st.selectbox(
+                "按对账状态筛选",
+                options=["全部", "仅看差异", "金额不符", "有账无银", "有银无账", "完全勾稽"],
+                index=1 if diff_total_cnt > 0 else 0,
+                key="recon_status_filter",
+            )
+        with rf2:
+            recon_kw = st.text_input(
+                "搜索凭证号 / 银行流水号 / 对手方",
+                placeholder="例如：V2026-0024、BNK2026、携程",
+                key="recon_kw_filter",
+            ).strip()
+
+        recon_rows: list[dict[str, Any]] = []
+        recon_statuses: list[str] = []
+        for item in r_items:
+            st_code = str(item.get("match_status", ""))
+            st_label = status_label_map.get(st_code, st_code)
+
+            if recon_filter == "仅看差异" and st_code == "MATCHED":
+                continue
+            if recon_filter in ("金额不符", "有账无银", "有银无账", "完全勾稽") and st_label != recon_filter:
+                continue
+
+            vid = item.get("voucher_id") or "—"
+            btx = item.get("bank_tx_id") or "—"
+            party = item.get("vendor") or item.get("counterparty") or "—"
+            dt_text = item.get("expense_date") or item.get("tx_date") or "—"
+            if item.get("expense_date") and item.get("tx_date") and item["expense_date"] != item["tx_date"]:
+                dt_text = f"{item['expense_date']} / {item['tx_date']}"
+
+            if recon_kw:
+                haystack = f"{vid} {btx} {party} {item.get('match_note', '')}".lower()
+                if recon_kw.lower() not in haystack:
+                    continue
+
+            recon_rows.append(
+                {
+                    "对账状态": st_label,
+                    "凭证号": vid,
+                    "银行流水号": btx,
+                    "日期（账/银）": dt_text,
+                    "对手方": party,
+                    "账面金额": f"¥{Decimal(str(item.get('book_amount', '0.00'))):,.2f}",
+                    "银行金额": f"¥{Decimal(str(item.get('bank_amount', '0.00'))):,.2f}",
+                    "差额（账-银）": f"¥{Decimal(str(item.get('diff_amount', '0.00'))):,.2f}",
+                    "核对说明": item.get("match_note", ""),
+                }
+            )
+            recon_statuses.append(st_code)
+
+        st.caption(f"显示 {len(recon_rows)} 条 / 共 {len(r_items)} 条核对记录")
+        if recon_rows:
+            df_recon = pd.DataFrame(recon_rows)
+
+            def _style_recon_status(col: pd.Series) -> list[str]:
+                styles: list[str] = []
+                for code in recon_statuses:
+                    if code == "MATCHED":
+                        styles.append("color: #059669; background-color: #ECFDF5; font-weight: 500;")
+                    elif code in ("AMOUNT_MISMATCH", "BOOK_ONLY"):
+                        styles.append("color: #E11D48; background-color: #FFF1F2; font-weight: 600;")
+                    else:
+                        styles.append("color: #D97706; background-color: #FFFBEB; font-weight: 600;")
+                return styles
+
+            styled_recon = df_recon.style.apply(_style_recon_status, subset=["对账状态"])
+            st.dataframe(styled_recon, use_container_width=True, hide_index=True, height=460)
+        else:
+            st.success("当前筛选条件下无对应记录。")

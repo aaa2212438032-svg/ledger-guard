@@ -19,6 +19,7 @@ data/*.parquet
 data/raw/
 # 保留本项目的模拟测试样本，方便复现
 !data/sample_expenses.csv
+!data/sample_bank_statements.csv
 
 # SQLite 本地数据库文件（避免二进制数据库被提交到 GitHub）
 data/*.db

@@ -6,6 +6,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SAMPLE_CSV_PATH = PROJECT_ROOT / "data" / "sample_expenses.csv"
+SAMPLE_BANK_CSV_PATH = PROJECT_ROOT / "data" / "sample_bank_statements.csv"
 
 _FALLBACK_DEMO_CSV = "\n".join(
     [
@@ -24,9 +25,27 @@ _FALLBACK_DEMO_CSV = "\n".join(
     ]
 )
 
+_FALLBACK_DEMO_BANK_CSV = "\n".join(
+    [
+        "bank_tx_id,tx_date,counterparty,amount,ref_voucher_id,memo",
+        "BNK-D001,2026-01-05,得力办公,120.00,D2026-0001,对公转账-日常文具",
+        "BNK-D002,2026-01-08,晨光文具,135.00,,银联代付清算T+2",
+        "BNK-D003,2026-01-07,得力办公,180.00,D2026-0003,实付金额差异",
+        "BNK-D004,2026-01-12,携程商旅,1280.00,D2026-0007,仅支付1次暴露重复报销",
+        "BNK-D005,2026-02-15,未知会所餐饮,3600.00,,疑似账外支出",
+    ]
+)
+
 
 def get_demo_csv_bytes() -> tuple[str, bytes]:
     """返回 (文件名, CSV UTF-8-SIG 字节流)，优先读取 data/sample_expenses.csv。"""
     if SAMPLE_CSV_PATH.exists():
         return SAMPLE_CSV_PATH.name, SAMPLE_CSV_PATH.read_bytes()
     return "demo_expenses.csv", _FALLBACK_DEMO_CSV.encode("utf-8-sig")
+
+
+def get_demo_bank_csv_bytes() -> tuple[str, bytes]:
+    """返回 (文件名, 银行流水 CSV UTF-8-SIG 字节流)，优先读取 data/sample_bank_statements.csv。"""
+    if SAMPLE_BANK_CSV_PATH.exists():
+        return SAMPLE_BANK_CSV_PATH.name, SAMPLE_BANK_CSV_PATH.read_bytes()
+    return "demo_bank_statements.csv", _FALLBACK_DEMO_BANK_CSV.encode("utf-8-sig")
