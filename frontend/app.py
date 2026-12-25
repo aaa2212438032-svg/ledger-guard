@@ -146,6 +146,10 @@ def _run_audit_upload(
         materiality_threshold=str(params["materiality_threshold"]),
         enable_timing_rules=params["enable_timing_rules"],
         enable_keyword_rules=params["enable_keyword_rules"],
+        enable_fuzzy_vendor=params["enable_v32_precision"],
+        duplicate_date_tolerance=1 if params["enable_v32_precision"] else 0,
+        outlier_method="log_iqr" if params["enable_v32_precision"] else "iqr",
+        min_group_size=10 if params["enable_v32_precision"] else 4,
     )
     bid = upload_res["batch_id"]
     summary_res = client.get_batch_summary(bid)
@@ -186,7 +190,7 @@ with st.sidebar:
             <span class="lg-brand-mark">LG</span>
             <div>
                 <div class="lg-brand-name">LedgerGuard</div>
-                <div class="lg-brand-sub">财务审计风控工作台 · v2.3</div>
+                <div class="lg-brand-sub">财务审计风控工作台 · v3.2</div>
             </div>
         </div>
         """,
@@ -246,12 +250,17 @@ with st.sidebar:
         )
         enable_timing_rules = st.checkbox("非工作日 / 期末突击检测", value=True)
         enable_keyword_rules = st.checkbox("摘要敏感词红旗检测", value=True)
+        enable_v32_precision = st.checkbox(
+            "启用 v3.2 高精度模式（实体归一化 + 对数 IQR + 小样本保护）",
+            value=True,
+        )
 
     current_params = {
         "split_window_days": int(split_window_days),
         "materiality_threshold": int(materiality_threshold),
         "enable_timing_rules": bool(enable_timing_rules),
         "enable_keyword_rules": bool(enable_keyword_rules),
+        "enable_v32_precision": bool(enable_v32_precision),
     }
     params_dirty = (
         st.session_state["applied_params"] is not None

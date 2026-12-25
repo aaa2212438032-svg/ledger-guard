@@ -77,19 +77,45 @@ def _evaluate_voucher_set(
     return compute_binary_metrics(tp, fp, fn, tn)
 
 
-def evaluate_v20_baseline(seed: int = 42) -> dict[str, Any]:
-    """在内存中使用当前 v2.0 规则与对账引擎运行全量基准评测，返回完整结构化报告。"""
+def _run_evaluation(
+    seed: int = 42,
+    version_label: str = "v2.0.0",
+    enable_fuzzy_vendor: bool = False,
+    duplicate_date_tolerance: int = 0,
+    split_min_single_ratio: Decimal = Decimal("0"),
+    split_exclude_exact_duplicates: bool = False,
+    outlier_method: str = "iqr",
+    outlier_iqr_multiplier: Decimal = Decimal("1.5"),
+    min_group_size: int = 4,
+) -> dict[str, Any]:
+    """在内存中使用指定规则配置运行全量基准评测，返回完整结构化报告。"""
     dataset = build_benchmark_dataset(seed=seed)
     expenses = dataset["expenses"]
     bank_txs = dataset["bank_txs"]
     gt_exp: dict[str, dict[str, Any]] = dataset["ground_truth"]["expenses"]
     gt_bank: dict[str, dict[str, Any]] = dataset["ground_truth"]["bank_txs"]
 
-    # 1. 运行 v2.0 全部 5 条规则（默认 v2.1 审计参数：3 天窗口、500 元门槛、开启时间与敏感词）
+    # 1. 运行全部 5 条规则
     t0 = time.perf_counter()
-    dup_alerts = detect_duplicate_claims(expenses)
-    split_alerts = detect_split_approvals(expenses, window_days=3)
-    outlier_alerts = detect_amount_outliers(expenses, materiality_threshold=Decimal("500"))
+    dup_alerts = detect_duplicate_claims(
+        expenses,
+        enable_fuzzy_vendor=enable_fuzzy_vendor,
+        date_tolerance_days=duplicate_date_tolerance,
+    )
+    split_alerts = detect_split_approvals(
+        expenses,
+        window_days=3,
+        enable_fuzzy_vendor=enable_fuzzy_vendor,
+        min_single_ratio=split_min_single_ratio,
+        exclude_exact_duplicates=split_exclude_exact_duplicates,
+    )
+    outlier_alerts = detect_amount_outliers(
+        expenses,
+        iqr_multiplier=outlier_iqr_multiplier,
+        min_group_size=min_group_size,
+        materiality_threshold=Decimal("500"),
+        method=outlier_method,
+    )
     timing_alerts = detect_timing_anomalies(expenses, materiality_threshold=Decimal("500"))
     keyword_alerts = detect_keyword_red_flags(expenses)
     rules_elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -214,7 +240,7 @@ def evaluate_v20_baseline(seed: int = 42) -> dict[str, Any]:
     }
 
     return {
-        "version": "v2.0.0",
+        "version": version_label,
         "seed": seed,
         "dataset_stats": {
             "total_expenses": len(expenses),
@@ -231,6 +257,35 @@ def evaluate_v20_baseline(seed: int = 42) -> dict[str, Any]:
         "reconciliation_metrics": reconciliation_metrics,
         "blind_spot_diagnosis": blind_spot_diagnosis,
     }
+
+
+def evaluate_v20_baseline(seed: int = 42) -> dict[str, Any]:
+    """运行 v2.0.0 基线配置评测（向后兼容 v3.1 测试）。"""
+    return _run_evaluation(
+        seed=seed,
+        version_label="v2.0.0",
+        enable_fuzzy_vendor=False,
+        duplicate_date_tolerance=0,
+        split_min_single_ratio=Decimal("0"),
+        split_exclude_exact_duplicates=False,
+        outlier_method="iqr",
+        min_group_size=4,
+    )
+
+
+def evaluate_v32_precision(seed: int = 42) -> dict[str, Any]:
+    """运行 v3.2 高精度配置评测（实体归一化 + 1天查重容差 + 拆单去噪 + 对数 IQR 外围栏 + 小样本保护）。"""
+    return _run_evaluation(
+        seed=seed,
+        version_label="v3.2",
+        enable_fuzzy_vendor=True,
+        duplicate_date_tolerance=1,
+        split_min_single_ratio=Decimal("0.30"),
+        split_exclude_exact_duplicates=True,
+        outlier_method="log_iqr",
+        outlier_iqr_multiplier=Decimal("2.5"),
+        min_group_size=10,
+    )
 
 
 def _fmt_pct(val: float) -> str:
@@ -338,11 +393,95 @@ def save_baseline_reports(report: dict[str, Any], output_dir: Path = REPORTS_DIR
     return json_path, md_path
 
 
+def _fmt_delta_pp(old_val: float, new_val: float) -> str:
+    diff_pp = (new_val - old_val) * 100.0
+    sign = "+" if diff_pp > 0 else ""
+    return f"{sign}{diff_pp:.1f}pp"
+
+
+def render_v32_comparison_markdown(v20: dict[str, Any], v32: dict[str, Any]) -> str:
+    """生成 v3.2 vs v2.0 并排定量对比 Markdown 报告。"""
+    p20 = v20["performance_ms"]
+    p32 = v32["performance_ms"]
+    b20 = v20["blind_spot_diagnosis"]
+    b32 = v32["blind_spot_diagnosis"]
+
+    lines = [
+        f"# LedgerGuard v3.2 vs v2.0 精准度定量对比报告（seed={v32['seed']}）",
+        "",
+        "## 1. 性能对比",
+        "",
+        f"- 5 条审计规则全量扫描耗时：`{p20['rules_scan_ms']} ms` (v2.0) → `{p32['rules_scan_ms']} ms` (v3.2)",
+        f"- 银企对账耗时：`{p20['reconciliation_ms']} ms` (v2.0) → `{p32['reconciliation_ms']} ms` (v3.2)",
+        "",
+        "## 2. 总体与分规则指标对比（v2.0 → v3.2）",
+        "",
+        "| 评测维度 | Precision (v2.0 → v3.2) | Recall (v2.0 → v3.2) | F1 (v2.0 → v3.2) | F1 提升 | FP 变化 | FN 变化 |",
+        "| :--- | :--- | :--- | :--- | ---: | ---: | ---: |",
+    ]
+
+    rows_spec = [
+        ("**单表审计总体（凭证级）**", v20["overall_audit_metrics"], v32["overall_audit_metrics"]),
+        ("规则 1：重复报销", v20["rule_metrics"]["duplicate_claims"], v32["rule_metrics"]["duplicate_claims"]),
+        ("规则 2：同日/跨日拆单", v20["rule_metrics"]["split_approvals"], v32["rule_metrics"]["split_approvals"]),
+        ("规则 3：异常尖峰（IQR → log_iqr）", v20["rule_metrics"]["amount_outliers"], v32["rule_metrics"]["amount_outliers"]),
+        ("规则 4：周末/月末突击", v20["rule_metrics"]["timing_anomalies"], v32["rule_metrics"]["timing_anomalies"]),
+        ("规则 5：摘要敏感红旗词", v20["rule_metrics"]["keyword_red_flags"], v32["rule_metrics"]["keyword_red_flags"]),
+    ]
+    for label, m20, m32 in rows_spec:
+        lines.append(
+            f"| {label} | {_fmt_pct(m20['precision'])} → {_fmt_pct(m32['precision'])} | "
+            f"{_fmt_pct(m20['recall'])} → {_fmt_pct(m32['recall'])} | "
+            f"**{_fmt_pct(m20['f1'])} → {_fmt_pct(m32['f1'])}** | "
+            f"**{_fmt_delta_pp(m20['f1'], m32['f1'])}** | "
+            f"{m20['fp']} → {m32['fp']} | {m20['fn']} → {m32['fn']} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 3. 单表四大盲区修复对比",
+            "",
+            "| 盲区场景 | v2.0 缺陷数 | v3.2 缺陷数 | 修复效果 |",
+            "| :--- | ---: | ---: | :--- |",
+            f"| 1a. 实体变体重复报销漏报 (FN) | {b20['fuzzy_vendor_duplicate']['missed_fn']} | {b32['fuzzy_vendor_duplicate']['missed_fn']} | 通用归一化 + 1天容差 |",
+            f"| 1b. 实体变体跨日拆单漏报 (FN) | {b20['fuzzy_vendor_split']['missed_fn']} | {b32['fuzzy_vendor_split']['missed_fn']} | 部门内并查集供应商聚类 |",
+            f"| 2a. 正常右偏大额单据误报 (FP) | {b20['skewed_normal_outliers']['false_positive_fp']} | {b32['skewed_normal_outliers']['false_positive_fp']} | 对数空间 `ln(1+x)` 稳健 IQR |",
+            f"| 2b. 小样本冷门类别误报 (FP) | {b20['small_sample_category_outliers']['false_positive_fp']} | {b32['small_sample_category_outliers']['false_positive_fp']} | `min_group_size=10` 保护 |",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def save_v32_comparison_reports(
+    v20: dict[str, Any],
+    v32: dict[str, Any],
+    output_dir: Path = REPORTS_DIR,
+) -> tuple[Path, Path]:
+    """落盘 v3.2 vs v2.0 对比报告 JSON 与 Markdown。"""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    json_path = output_dir / "v32_vs_v20.json"
+    md_path = output_dir / "v32_vs_v20.md"
+
+    payload = {"v20": v20, "v32": v32}
+    json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    md_path.write_text(render_v32_comparison_markdown(v20, v32), encoding="utf-8")
+    return json_path, md_path
+
+
 def main() -> None:
-    report = evaluate_v20_baseline(seed=42)
-    json_path, md_path = save_baseline_reports(report)
-    print(render_markdown_report(report))
-    print(f"基线底片已保存：\n  - {json_path}\n  - {md_path}")
+    baseline_json = REPORTS_DIR / "baseline_v20.json"
+    if baseline_json.exists():
+        v20_report = json.loads(baseline_json.read_text(encoding="utf-8"))
+    else:
+        v20_report = evaluate_v20_baseline(seed=42)
+        save_baseline_reports(v20_report)
+
+    v32_report = evaluate_v32_precision(seed=42)
+    cmp_json, cmp_md = save_v32_comparison_reports(v20_report, v32_report)
+    print(render_v32_comparison_markdown(v20_report, v32_report))
+    print(f"对比报告已保存：\n  - {cmp_json}\n  - {cmp_md}")
 
 
 if __name__ == "__main__":

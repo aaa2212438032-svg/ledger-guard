@@ -192,9 +192,13 @@ async def upload_and_audit_csv(
     materiality_threshold: Decimal = Decimal("0"),
     enable_timing_rules: bool = False,
     enable_keyword_rules: bool = False,
+    enable_fuzzy_vendor: bool = False,
+    duplicate_date_tolerance: int = 0,
+    outlier_method: str = "iqr",
+    min_group_size: int = 4,
     db_path: Path = Depends(get_db_path),
 ) -> UploadAuditResponse:
-    """上传报销流水 CSV，执行清洗、审计规则排查并原子落库（默认参数 100% 向后兼容 v0.3/v0.4）。"""
+    """上传报销流水 CSV，执行清洗、审计规则排查并原子落库（默认参数 100% 向后兼容 v0.3-v2.3）。"""
     if split_window_days < 1 or split_window_days > 30:
         raise HTTPException(
             status_code=400,
@@ -204,6 +208,21 @@ async def upload_and_audit_csv(
         raise HTTPException(
             status_code=400,
             detail="materiality_threshold 不能小于 0",
+        )
+    if duplicate_date_tolerance < 0 or duplicate_date_tolerance > 15:
+        raise HTTPException(
+            status_code=400,
+            detail="duplicate_date_tolerance 必须在 0 到 15 之间",
+        )
+    if outlier_method not in ("iqr", "log_iqr"):
+        raise HTTPException(
+            status_code=400,
+            detail="outlier_method 仅支持 'iqr' 或 'log_iqr'",
+        )
+    if min_group_size < 4:
+        raise HTTPException(
+            status_code=400,
+            detail="min_group_size 不能小于 4",
         )
 
     filename = file.filename or ""
@@ -231,14 +250,24 @@ async def upload_and_audit_csv(
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
 
-    duplicate_alerts = detect_duplicate_claims(clean_records)
+    duplicate_alerts = detect_duplicate_claims(
+        clean_records,
+        enable_fuzzy_vendor=enable_fuzzy_vendor,
+        date_tolerance_days=duplicate_date_tolerance,
+    )
     split_alerts = detect_split_approvals(
         clean_records,
         window_days=split_window_days,
+        enable_fuzzy_vendor=enable_fuzzy_vendor,
+        min_single_ratio=Decimal("0.30") if enable_fuzzy_vendor else Decimal("0"),
+        exclude_exact_duplicates=enable_fuzzy_vendor,
     )
     outlier_alerts = detect_amount_outliers(
         clean_records,
+        iqr_multiplier=Decimal("2.5") if outlier_method == "log_iqr" else Decimal("1.5"),
+        min_group_size=min_group_size,
         materiality_threshold=materiality_threshold,
+        method=outlier_method,
     )
     timing_alerts = (
         detect_timing_anomalies(

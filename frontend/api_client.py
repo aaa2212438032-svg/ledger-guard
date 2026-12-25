@@ -93,8 +93,12 @@ class LedgerGuardAPIClient:
         materiality_threshold: str | int | float | None = None,
         enable_timing_rules: bool | None = None,
         enable_keyword_rules: bool | None = None,
+        enable_fuzzy_vendor: bool | None = None,
+        duplicate_date_tolerance: int | None = None,
+        outlier_method: str | None = None,
+        min_group_size: int | None = None,
     ) -> dict[str, Any]:
-        """上传报销流水 CSV 并触发清洗、审计与入库（可选透传 v2.1 规则参数）。"""
+        """上传报销流水 CSV 并触发清洗、审计与入库（可选透传 v2.1/v3.2 规则参数）。"""
         params: dict[str, Any] = {}
         if split_window_days is not None:
             params["split_window_days"] = int(split_window_days)
@@ -104,6 +108,14 @@ class LedgerGuardAPIClient:
             params["enable_timing_rules"] = bool(enable_timing_rules)
         if enable_keyword_rules is not None:
             params["enable_keyword_rules"] = bool(enable_keyword_rules)
+        if enable_fuzzy_vendor is not None:
+            params["enable_fuzzy_vendor"] = bool(enable_fuzzy_vendor)
+        if duplicate_date_tolerance is not None:
+            params["duplicate_date_tolerance"] = int(duplicate_date_tolerance)
+        if outlier_method is not None:
+            params["outlier_method"] = str(outlier_method)
+        if min_group_size is not None:
+            params["min_group_size"] = int(min_group_size)
 
         request_kwargs: dict[str, Any] = {
             "files": {"file": (filename, file_bytes, "text/csv")},
