@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -28,7 +28,7 @@ class DirtyRecordItem(BaseModel):
 
 
 class AlertItem(BaseModel):
-    """落库后的单条审计告警明细。"""
+    """落库后的单条审计告警明细（含人工复核留痕字段）。"""
 
     id: int
     batch_id: int
@@ -36,6 +36,22 @@ class AlertItem(BaseModel):
     summary: str
     details: dict[str, Any]
     created_at: str
+    review_status: str = "PENDING"
+    reviewer: str = ""
+    review_comment: str = ""
+    reviewed_at: str = ""
+
+
+class AlertReviewRequest(BaseModel):
+    """人工复核告警处置请求。"""
+
+    review_status: Literal["PENDING", "CONFIRMED", "FALSE_POSITIVE"]
+    reviewer: str = ""
+    review_comment: str = ""
+
+
+class AlertReviewResponse(AlertItem):
+    """人工复核更新后的告警响应。"""
 
 
 class UploadAuditResponse(BaseModel):

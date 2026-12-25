@@ -63,6 +63,7 @@ def _init_session_state() -> None:
         "expenses": [],
         "ai_report": None,
         "reconciliation": None,
+        "workpaper_bytes": None,
         "last_file_name": None,
         "last_file_bytes": None,
         "applied_params": None,
@@ -95,6 +96,7 @@ def _apply_upload_result(
     st.session_state["expenses"] = expenses_res.get("expenses", [])
     st.session_state["ai_report"] = None
     st.session_state["reconciliation"] = None
+    st.session_state["workpaper_bytes"] = None
     st.session_state["last_file_name"] = filename
     st.session_state["last_file_bytes"] = file_bytes
     st.session_state["applied_params"] = params_snapshot
@@ -125,6 +127,7 @@ def _apply_history_result(
     st.session_state["expenses"] = expenses
     st.session_state["ai_report"] = None
     st.session_state["reconciliation"] = None
+    st.session_state["workpaper_bytes"] = None
     st.session_state["last_file_name"] = None
     st.session_state["last_file_bytes"] = None
     st.session_state["applied_params"] = None
@@ -183,7 +186,7 @@ with st.sidebar:
             <span class="lg-brand-mark">LG</span>
             <div>
                 <div class="lg-brand-name">LedgerGuard</div>
-                <div class="lg-brand-sub">财务审计风控工作台 · v2.2</div>
+                <div class="lg-brand-sub">财务审计风控工作台 · v2.3</div>
             </div>
         </div>
         """,
@@ -353,13 +356,37 @@ clean_rows = int(meta.get("clean_rows") or len(expenses_all))
 dirty_rows = meta.get("dirty_rows")
 clean_rate = (clean_rows / total_rows * 100.0) if (total_rows and total_rows > 0) else None
 
-# 主区页头（干干净净只留主标题，删掉啰嗦小字）
-head_left, head_right = st.columns([3.0, 1.4])
+# 主区页头（干干净净只留主标题与高频操作：导出底稿 + AI 简报/重跑）
+head_left, head_wp, head_right = st.columns([2.5, 1.25, 1.25], gap="small")
 with head_left:
     st.markdown(
         f'<div class="lg-page-title" style="margin-bottom:0.4rem;">审计工作台 · 批次 #{batch_id}</div>',
         unsafe_allow_html=True,
     )
+with head_wp:
+    if backend_online and st.session_state["workpaper_bytes"] is None:
+        try:
+            st.session_state["workpaper_bytes"] = client.download_batch_workpaper(batch_id)
+        except APIClientError:
+            st.session_state["workpaper_bytes"] = None
+    wp_bytes: bytes | None = st.session_state["workpaper_bytes"]
+    if wp_bytes is not None:
+        st.download_button(
+            label="导出 Excel 底稿 (.xlsx)",
+            data=wp_bytes,
+            file_name=f"ledger_guard_batch_{batch_id}_workpaper.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            key="top_dl_workpaper",
+        )
+    else:
+        st.button(
+            "导出 Excel 底稿 (.xlsx)",
+            type="secondary",
+            use_container_width=True,
+            disabled=True,
+            key="top_dl_workpaper_disabled",
+        )
 with head_right:
     if params_dirty:
         if st.button("按新参数重跑审计", type="primary", use_container_width=True, key="top_rerun"):
@@ -557,17 +584,49 @@ with tab_overview:
         st.info("当前筛选条件下暂无部门数据。")
 
 # ==============================================================================
-# Tab 2: 风险明细与脏数据（强溯源卡片 + 脏数据 CSV 导出）
+# Tab 2: 风险明细与脏数据（复核进度条 + 强溯源卡片 + 复核处置表单 + 脏数据导出）
 # ==============================================================================
 with tab_drilldown:
     expense_by_voucher = {str(e.get("voucher_id", "")): e for e in expenses_all if e.get("voucher_id")}
-    f1, f2 = st.columns([1, 1.6])
+
+    # 审计复核进度条
+    total_rel = len(relevant_alerts)
+    confirmed_cnt = sum(1 for a in relevant_alerts if a.get("review_status") == "CONFIRMED")
+    false_pos_cnt = sum(1 for a in relevant_alerts if a.get("review_status") == "FALSE_POSITIVE")
+    pending_cnt = total_rel - confirmed_cnt - false_pos_cnt
+    reviewed_cnt = confirmed_cnt + false_pos_cnt
+    review_ratio = (reviewed_cnt / total_rel) if total_rel > 0 else 1.0
+
+    st.markdown(
+        f'<div class="lg-widget-head" style="margin-top:0.35rem;margin-bottom:0.25rem;">'
+        f'<span class="lg-widget-title">审计复核进度</span>'
+        f'<span class="lg-widget-sub">已复核 {reviewed_cnt} / {total_rel} 项 ｜ '
+        f'确认异常 {confirmed_cnt} ｜ 已核实误报 {false_pos_cnt} ｜ 待核查 {pending_cnt}</span>'
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+    st.progress(review_ratio)
+
+    f1, f2, f3 = st.columns([1.0, 1.0, 1.4])
     rule_options = ["全部规则"] + sorted(
         {get_rule_meta(str(a.get("rule_name", "")))[0] for a in relevant_alerts}
     )
+    review_status_label_map = {
+        "PENDING": "待核查",
+        "CONFIRMED": "确认异常",
+        "FALSE_POSITIVE": "已核实误报",
+    }
+    label_to_review_status = {v: k for k, v in review_status_label_map.items()}
+
     with f1:
         selected_rule_label = st.selectbox("按规则类型筛选", options=rule_options)
     with f2:
+        selected_review_filter = st.selectbox(
+            "按复核状态筛选",
+            options=["全部状态", "待核查", "确认异常", "已核实误报"],
+            key="review_status_filter",
+        )
+    with f3:
         keyword = st.text_input("按凭证号或摘要关键词搜索", placeholder="例如：V2026-0015、携程、无票").strip()
 
     filtered_alerts = []
@@ -575,11 +634,15 @@ with tab_drilldown:
         rule_label, severity = get_rule_meta(str(alert.get("rule_name", "")))
         if selected_rule_label != "全部规则" and rule_label != selected_rule_label:
             continue
+        cur_rev_status = str(alert.get("review_status") or "PENDING")
+        cur_rev_label = review_status_label_map.get(cur_rev_status, "待核查")
+        if selected_review_filter != "全部状态" and cur_rev_label != selected_review_filter:
+            continue
         vouchers = extract_alert_voucher_ids(alert)
         rows = extract_alert_row_numbers(alert)
         v_txt, r_txt = _format_ref_texts(vouchers, rows)
         if keyword:
-            haystack = f"{alert.get('summary', '')} {v_txt}".lower()
+            haystack = f"{alert.get('summary', '')} {v_txt} {alert.get('reviewer', '')} {alert.get('review_comment', '')}".lower()
             if keyword.lower() not in haystack:
                 continue
         amt = estimate_alert_amount(alert, expense_by_voucher)
@@ -590,6 +653,12 @@ with tab_drilldown:
         st.success("当前筛选条件下没有命中风险告警。")
     else:
         for alert, rule_label, severity, v_txt, r_txt, amt in filtered_alerts:
+            alert_id = int(alert.get("id", 0))
+            cur_status = str(alert.get("review_status") or "PENDING")
+            cur_reviewer = str(alert.get("reviewer") or "")
+            cur_comment = str(alert.get("review_comment") or "")
+            cur_reviewed_at = str(alert.get("reviewed_at") or "")
+
             st.markdown(
                 render_alert_card(
                     rule_label=rule_label,
@@ -598,11 +667,65 @@ with tab_drilldown:
                     vouchers_text=v_txt,
                     rows_text=r_txt,
                     amount_text=f"¥{amt:,.2f}" if amt > 0 else "",
+                    review_status=cur_status,
+                    reviewer=cur_reviewer,
+                    review_comment=cur_comment,
+                    reviewed_at=cur_reviewed_at,
                 ),
                 unsafe_allow_html=True,
             )
-            with st.expander("查看结构化告警明细", expanded=False):
-                st.json(alert.get("details", {}))
+
+            col_rev_exp, col_json_exp = st.columns([1.4, 1.0])
+            with col_rev_exp:
+                with st.expander("复核处置", expanded=False):
+                    status_choices = ["待核查", "确认异常", "已核实误报"]
+                    default_idx = status_choices.index(review_status_label_map.get(cur_status, "待核查"))
+                    with st.form(key=f"review_form_{alert_id}"):
+                        rf_c1, rf_c2 = st.columns([1, 1])
+                        with rf_c1:
+                            new_status_label = st.selectbox(
+                                "处置结论",
+                                options=status_choices,
+                                index=default_idx,
+                                key=f"rev_status_{alert_id}",
+                            )
+                        with rf_c2:
+                            new_reviewer = st.text_input(
+                                "复核人",
+                                value=cur_reviewer,
+                                placeholder="例如：王审计",
+                                key=f"rev_person_{alert_id}",
+                            )
+                        new_comment = st.text_input(
+                            "核查说明",
+                            value=cur_comment,
+                            placeholder="例如：已核对原始发票与审批邮件，确认属实",
+                            key=f"rev_comment_{alert_id}",
+                        )
+                        submitted = st.form_submit_button(
+                            "保存复核",
+                            type="primary",
+                            disabled=not backend_online,
+                        )
+                        if submitted:
+                            try:
+                                updated_alert = client.update_alert_review(
+                                    alert_id=alert_id,
+                                    review_status=label_to_review_status[new_status_label],
+                                    reviewer=new_reviewer.strip(),
+                                    review_comment=new_comment.strip(),
+                                )
+                                st.session_state["alerts"] = [
+                                    updated_alert if int(a.get("id", -1)) == alert_id else a
+                                    for a in st.session_state["alerts"]
+                                ]
+                                st.session_state["workpaper_bytes"] = None
+                                st.rerun()
+                            except APIClientError as exc:
+                                st.error(exc.message)
+            with col_json_exp:
+                with st.expander("查看结构化告警明细", expanded=False):
+                    st.json(alert.get("details", {}))
 
     st.divider()
     d_head, d_btn = st.columns([3.2, 1.1])
@@ -835,7 +958,7 @@ with tab_recon:
         except APIClientError:
             pass
 
-    rc1, rc2, rc3, rc4 = st.columns([2.1, 0.9, 1.0, 1.2], gap="medium")
+    rc1, rc2, rc3, rc4 = st.columns([1.7, 0.85, 1.15, 1.5], gap="medium")
     with rc1:
         bank_file = st.file_uploader(
             "上传银行对账单 CSV",
@@ -882,6 +1005,7 @@ with tab_recon:
                         file_bytes=bank_file.getvalue(),
                         date_tolerance_days=int(tolerance_days),
                     )
+                    st.session_state["workpaper_bytes"] = None
             except APIClientError as exc:
                 st.error(exc.message)
 
@@ -895,6 +1019,7 @@ with tab_recon:
                     file_bytes=demo_bank_bytes,
                     date_tolerance_days=int(tolerance_days),
                 )
+                st.session_state["workpaper_bytes"] = None
         except APIClientError as exc:
             st.error(exc.message)
 

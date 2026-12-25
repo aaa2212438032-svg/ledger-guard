@@ -18,6 +18,14 @@ from typing import Any
 
 CENT_FACTOR = Decimal("100")
 CENT_QUANT = Decimal("0.01")
+VALID_REVIEW_STATUSES = ("PENDING", "CONFIRMED", "FALSE_POSITIVE")
+
+_ALERT_REVIEW_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("review_status", "TEXT NOT NULL DEFAULT 'PENDING'"),
+    ("reviewer", "TEXT NOT NULL DEFAULT ''"),
+    ("review_comment", "TEXT NOT NULL DEFAULT ''"),
+    ("reviewed_at", "TEXT NOT NULL DEFAULT ''"),
+)
 
 
 def yuan_to_cents(amount: Decimal) -> int:
@@ -89,6 +97,10 @@ def init_db(db_path: str | Path) -> None:
                     summary TEXT NOT NULL,
                     details_json TEXT NOT NULL,
                     created_at TEXT NOT NULL,
+                    review_status TEXT NOT NULL DEFAULT 'PENDING',
+                    reviewer TEXT NOT NULL DEFAULT '',
+                    review_comment TEXT NOT NULL DEFAULT '',
+                    reviewed_at TEXT NOT NULL DEFAULT '',
                     FOREIGN KEY (batch_id) REFERENCES import_batches(id)
                 );
 
@@ -123,6 +135,16 @@ def init_db(db_path: str | Path) -> None:
                 );
                 """
             )
+            # 幂等无损增量迁移：兼容 v0.2-v2.2 老库中尚未包含复核字段的 audit_alerts 表
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(audit_alerts)").fetchall()
+            }
+            for col_name, col_def in _ALERT_REVIEW_MIGRATIONS:
+                if col_name not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE audit_alerts ADD COLUMN {col_name} {col_def}"
+                    )
     finally:
         conn.close()
 
@@ -234,13 +256,30 @@ def get_department_summary(db_path: str | Path, batch_id: int) -> list[dict[str,
         conn.close()
 
 
+def _row_to_alert_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "batch_id": int(row["batch_id"]),
+        "rule_name": row["rule_name"],
+        "summary": row["summary"],
+        "details": json.loads(row["details_json"]),
+        "created_at": row["created_at"],
+        "review_status": row["review_status"] or "PENDING",
+        "reviewer": row["reviewer"] or "",
+        "review_comment": row["review_comment"] or "",
+        "reviewed_at": row["reviewed_at"] or "",
+    }
+
+
 def get_batch_alerts(db_path: str | Path, batch_id: int) -> list[dict[str, Any]]:
-    """按 batch_id 查询落库的告警记录，并将 details_json 反序列化为 Python 对象。"""
+    """按 batch_id 查询落库的告警记录（含人工复核字段），并将 details_json 反序列化为 Python 对象。"""
     conn = get_connection(db_path)
     try:
         rows = conn.execute(
             """
-            SELECT id, batch_id, rule_name, summary, details_json, created_at
+            SELECT
+                id, batch_id, rule_name, summary, details_json, created_at,
+                review_status, reviewer, review_comment, reviewed_at
             FROM audit_alerts
             WHERE batch_id = ?
             ORDER BY id ASC
@@ -248,17 +287,79 @@ def get_batch_alerts(db_path: str | Path, batch_id: int) -> list[dict[str, Any]]
             (batch_id,),
         ).fetchall()
 
-        return [
-            {
-                "id": int(row["id"]),
-                "batch_id": int(row["batch_id"]),
-                "rule_name": row["rule_name"],
-                "summary": row["summary"],
-                "details": json.loads(row["details_json"]),
-                "created_at": row["created_at"],
-            }
-            for row in rows
-        ]
+        return [_row_to_alert_dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def get_alert_by_id(db_path: str | Path, alert_id: int) -> dict[str, Any] | None:
+    """只读辅助函数：按 alert_id 查询单条告警及复核状态，不存在则返回 None。"""
+    conn = get_connection(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT
+                id, batch_id, rule_name, summary, details_json, created_at,
+                review_status, reviewer, review_comment, reviewed_at
+            FROM audit_alerts
+            WHERE id = ?
+            LIMIT 1
+            """,
+            (alert_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return _row_to_alert_dict(row)
+    finally:
+        conn.close()
+
+
+def update_alert_review(
+    db_path: str | Path,
+    alert_id: int,
+    review_status: str,
+    reviewer: str,
+    review_comment: str,
+) -> dict[str, Any] | None:
+    """更新指定告警的人工复核处置状态与说明，自动记录 UTC ISO 时间戳并返回更新后的完整告警对象。"""
+    if review_status not in VALID_REVIEW_STATUSES:
+        raise ValueError(
+            f"非法的复核状态：{review_status}，仅允许 {', '.join(VALID_REVIEW_STATUSES)}"
+        )
+
+    reviewed_at = _utc_now_iso()
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            cursor = conn.execute(
+                """
+                UPDATE audit_alerts
+                SET review_status = ?, reviewer = ?, review_comment = ?, reviewed_at = ?
+                WHERE id = ?
+                """,
+                (
+                    review_status,
+                    str(reviewer).strip(),
+                    str(review_comment).strip(),
+                    reviewed_at,
+                    alert_id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                return None
+
+        row = conn.execute(
+            """
+            SELECT
+                id, batch_id, rule_name, summary, details_json, created_at,
+                review_status, reviewer, review_comment, reviewed_at
+            FROM audit_alerts
+            WHERE id = ?
+            LIMIT 1
+            """,
+            (alert_id,),
+        ).fetchone()
+        return _row_to_alert_dict(row) if row is not None else None
     finally:
         conn.close()
 

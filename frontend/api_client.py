@@ -157,3 +157,49 @@ class LedgerGuardAPIClient:
             f"/api/v1/batches/{int(batch_id)}/reconciliation",
             timeout=10.0,
         )
+
+    def update_alert_review(
+        self,
+        alert_id: int,
+        review_status: str,
+        reviewer: str,
+        review_comment: str,
+    ) -> dict[str, Any]:
+        """提交单条告警的人工复核处置结果。"""
+        return self._request(
+            "PATCH",
+            f"/api/v1/alerts/{int(alert_id)}/review",
+            timeout=10.0,
+            json={
+                "review_status": review_status,
+                "reviewer": reviewer,
+                "review_comment": review_comment,
+            },
+        )
+
+    def download_batch_workpaper(self, batch_id: int) -> bytes:
+        """从后端下载指定批次的多页签 Excel 审计底稿二进制字节流（.xlsx）。"""
+        path = f"/api/v1/batches/{int(batch_id)}/workpaper"
+        url = f"{self.base_url}{path}"
+        timeout = 30.0
+        try:
+            with httpx.Client(transport=self._transport, timeout=timeout) as client:
+                response = client.request("GET", url)
+        except httpx.ConnectError as exc:
+            raise APIClientError(
+                f"无法连接后端服务（{self.base_url}）。请先在终端启动：uvicorn src.api:app --reload",
+                status_code=None,
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise APIClientError(
+                f"下载审计底稿超时（{path}，超时 {timeout:.0f}s），请稍后重试。",
+                status_code=None,
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise APIClientError(f"网络通信异常：{exc}", status_code=None) from exc
+
+        if not response.is_success:
+            detail = self._extract_error_detail(response)
+            raise APIClientError(detail, status_code=response.status_code)
+
+        return response.content

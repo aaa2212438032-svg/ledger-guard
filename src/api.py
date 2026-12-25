@@ -13,7 +13,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Response, UploadFile
 
 from src.cleaner import load_and_clean_csv
 from src.llm_client import (
@@ -33,6 +33,8 @@ from src.rules import (
 )
 from src.schemas import (
     AlertItem,
+    AlertReviewRequest,
+    AlertReviewResponse,
     BatchAlertsResponse,
     BatchExpensesResponse,
     BatchReportResponse,
@@ -49,6 +51,7 @@ from src.schemas import (
 )
 from src.storage import (
     batch_exists,
+    get_alert_by_id,
     get_bank_reconciliation,
     get_batch,
     get_batch_alerts,
@@ -57,7 +60,9 @@ from src.storage import (
     init_db,
     save_audit_run,
     save_bank_reconciliation,
+    update_alert_review,
 )
+from src.workpaper import build_audit_workpaper_bytes
 
 APP_VERSION = "0.3.0"
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -546,3 +551,70 @@ def read_batch_reconciliation(
             detail=f"批次 batch_id={batch_id} 尚未执行银企对账",
         )
     return _format_reconciliation_response(saved)
+
+
+@app.patch(
+    "/api/v1/alerts/{alert_id}/review",
+    response_model=AlertReviewResponse,
+    tags=["告警复核"],
+)
+def review_alert(
+    alert_id: int,
+    payload: AlertReviewRequest,
+    db_path: Path = Depends(get_db_path),
+) -> AlertReviewResponse:
+    """更新单条审计告警的人工复核状态、复核人与核查说明并留痕时间戳。"""
+    init_db(db_path)
+    existing = get_alert_by_id(db_path, alert_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail=f"未找到告警 alert_id={alert_id}")
+
+    try:
+        updated = update_alert_review(
+            db_path=db_path,
+            alert_id=alert_id,
+            review_status=payload.review_status,
+            reviewer=payload.reviewer,
+            review_comment=payload.review_comment,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"未找到告警 alert_id={alert_id}")
+    return AlertReviewResponse(**updated)
+
+
+@app.get(
+    "/api/v1/batches/{batch_id}/workpaper",
+    tags=["审计底稿"],
+)
+def download_batch_workpaper(
+    batch_id: int,
+    db_path: Path = Depends(get_db_path),
+) -> Response:
+    """导出指定批次的 4 页签标准 Excel 审计底稿（.xlsx）。"""
+    init_db(db_path)
+    batch_info = get_batch(db_path, batch_id)
+    if batch_info is None:
+        raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
+
+    departments = get_department_summary(db_path, batch_id)
+    alerts = get_batch_alerts(db_path, batch_id)
+    reconciliation = get_bank_reconciliation(db_path, batch_id)
+    expenses = get_batch_expenses(db_path, batch_id)
+
+    xlsx_bytes = build_audit_workpaper_bytes(
+        batch_info=batch_info,
+        departments=departments,
+        alerts=alerts,
+        reconciliation=reconciliation,
+        expenses=expenses,
+    )
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="ledger_guard_batch_{batch_id}_workpaper.xlsx"'
+        },
+    )

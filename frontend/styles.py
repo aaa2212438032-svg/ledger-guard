@@ -421,8 +421,12 @@ def render_alert_card(
     vouchers_text: str,
     rows_text: str,
     amount_text: str = "",
+    review_status: str = "PENDING",
+    reviewer: str = "",
+    review_comment: str = "",
+    reviewed_at: str = "",
 ) -> str:
-    """渲染强溯源风险告警卡片（全量 html.escape 防 XSS）。"""
+    """渲染强溯源风险告警卡片（含人工复核状态与说明，全量 html.escape 防 XSS）。"""
     sev_key = severity if severity in ("high", "medium", "clean", "denoised") else "medium"
     badge_class = f"lg-badge-{sev_key}"
     border_color = get_severity_color(sev_key)
@@ -438,17 +442,42 @@ def render_alert_card(
         else ""
     )
 
+    review_badge_map = {
+        "PENDING": ("待核查", "lg-badge-medium"),
+        "CONFIRMED": ("确认异常", "lg-badge-high"),
+        "FALSE_POSITIVE": ("已核实误报", "lg-badge-denoised"),
+    }
+    rev_label, rev_cls = review_badge_map.get(str(review_status or "PENDING"), ("待核查", "lg-badge-medium"))
+    review_badge_html = f'<span class="lg-badge {rev_cls}">{rev_label}</span>'
+
+    review_meta_parts: list[str] = []
+    if str(reviewer or "").strip():
+        review_meta_parts.append(f"复核人：{html.escape(str(reviewer).strip())}")
+    if str(review_comment or "").strip():
+        review_meta_parts.append(f"说明：{html.escape(str(review_comment).strip())}")
+    if str(reviewed_at or "").strip():
+        review_meta_parts.append(html.escape(str(reviewed_at).strip()))
+
+    review_footer_html = (
+        f'<div style="margin-top:0.45rem;padding-top:0.4rem;border-top:1px dashed #E2E8F0;font-size:0.78rem;color:#64748B;">'
+        f'{" &nbsp;·&nbsp; ".join(review_meta_parts)}</div>'
+        if review_meta_parts
+        else ""
+    )
+
     return (
         f'<div class="lg-alert-card" style="border-left-color:{border_color};">'
         f'<div class="lg-alert-head">'
         f'<div class="lg-alert-head-left">'
         f'<span class="lg-badge {badge_class}">{badge_text}</span>'
+        f"{review_badge_html}"
         f'<span class="lg-alert-rule">{safe_rule}</span>'
         f'<span class="lg-alert-trace">凭证 {safe_vouchers} · {safe_rows}</span>'
         f"</div>"
         f"{amt_html}"
         f"</div>"
         f'<div class="lg-alert-summary">{safe_summary}</div>'
+        f"{review_footer_html}"
         f"</div>"
     )
 
