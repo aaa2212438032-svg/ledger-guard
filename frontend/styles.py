@@ -62,11 +62,14 @@ def get_custom_css() -> str:
 
     #MainMenu {visibility: hidden;}
     footer {visibility: hidden;}
-    [data-testid="stDeployButton"] {display: none;}
+    [data-testid="stDeployButton"],
+    .stAppDeployButton,
+    [data-testid="stAppDeployButton"] {display: none !important;}
+    [data-testid="stToolbar"] {visibility: hidden !important;}
     [data-testid="stAppViewContainer"] {background-color: #FFFFFF;}
     header[data-testid="stHeader"] {
         background-color: transparent !important;
-        height: 2.5rem !important;
+        height: 1.5rem !important;
     }
 
     /* 彻底放开宽屏容器宽度，避免窄栏挤压 */
@@ -75,10 +78,10 @@ def get_custom_css() -> str:
     .block-container {
         max-width: 100% !important;
         width: 100% !important;
-        padding-top: 3rem !important;
+        padding-top: 2.1rem !important;
         padding-left: 2.4rem !important;
         padding-right: 2.4rem !important;
-        padding-bottom: 3rem !important;
+        padding-bottom: 2.5rem !important;
     }
 
     /* 精致紧凑侧边栏 */
@@ -90,9 +93,10 @@ def get_custom_css() -> str:
         max-width: 270px !important;
     }
     section[data-testid="stSidebar"] .block-container {
-        padding-top: 1.4rem !important;
-        padding-left: 1.1rem !important;
-        padding-right: 1.1rem !important;
+        padding-top: 1.2rem !important;
+        padding-left: 1.05rem !important;
+        padding-right: 1.05rem !important;
+        padding-bottom: 3rem !important;
     }
 
     /* 品牌区 */
@@ -211,48 +215,78 @@ def get_custom_css() -> str:
     .lg-badge-clean { color: #059669; background-color: #ECFDF5; border: 1px solid #A7F3D0; }
     .lg-badge-denoised { color: #64748B; background-color: #F1F5F9; border: 1px solid #E2E8F0; }
 
-    /* 强溯源风险告警卡片 */
+    /* 极简细线告警清单行（方案 A：去圆角框、去粗左彩条、去胶囊堆砌） */
     .lg-alert-card {
-        background-color: #FFFFFF;
-        border: 1px solid #E5E7EB;
-        border-left: 3px solid #D97706;
-        border-radius: 10px;
-        padding: 0.95rem 1.2rem;
-        margin-bottom: 0.65rem;
+        background-color: transparent;
+        border: none;
+        border-top: 1px solid #F1F5F9;
+        border-radius: 0;
+        padding: 1rem 0.45rem 0.65rem 0.45rem;
+        margin-bottom: 0;
+        transition: background-color 0.12s ease;
+    }
+    .lg-alert-card:hover {
+        background-color: #FAFBFD;
     }
     .lg-alert-head {
         display: flex;
-        align-items: center;
+        align-items: baseline;
         justify-content: space-between;
-        gap: 0.6rem;
+        gap: 0.75rem;
         flex-wrap: wrap;
-        margin-bottom: 0.4rem;
+        margin-bottom: 0.3rem;
     }
     .lg-alert-head-left {
         display: flex;
-        align-items: center;
-        gap: 0.55rem;
+        align-items: baseline;
+        gap: 0.45rem;
         flex-wrap: wrap;
     }
-    .lg-alert-rule { font-size: 0.88rem; font-weight: 700; color: #0F172A; }
-    .lg-alert-trace {
-        font-size: 0.76rem;
-        color: #334155;
-        background: #F8FAFC;
-        border: 1px solid #E2E8F0;
-        padding: 0.14rem 0.5rem;
-        border-radius: 5px;
-        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    .lg-alert-rule {
+        font-size: 0.96rem;
+        font-weight: 700;
+        color: #0F172A;
+    }
+    .lg-alert-sev {
+        font-size: 0.8rem;
+        font-weight: 600;
     }
     .lg-alert-amount {
-        font-size: 0.95rem;
+        font-size: 1.02rem;
         font-weight: 750;
+        color: #0F172A;
         font-variant-numeric: tabular-nums;
+        white-space: nowrap;
     }
     .lg-alert-summary {
-        font-size: 0.86rem;
-        color: #475569;
-        line-height: 1.5;
+        font-size: 0.88rem;
+        color: #334155;
+        line-height: 1.55;
+        margin-bottom: 0.3rem;
+    }
+    .lg-alert-meta {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 0.75rem;
+        flex-wrap: wrap;
+        font-size: 0.79rem;
+        color: #64748B;
+    }
+    .lg-alert-trace {
+        color: #64748B;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 0.78rem;
+    }
+    .lg-alert-review {
+        color: #64748B;
+        font-size: 0.79rem;
+    }
+    .lg-alert-comment {
+        font-size: 0.8rem;
+        color: #64748B;
+        margin-top: 0.22rem;
+        line-height: 1.45;
     }
 
     /* 高危待查优先队列 Top 3（极简无框清单行：去圆角框、去粗左红条、去粉胶囊） */
@@ -414,6 +448,18 @@ def render_kpi_card(
     )
 
 
+def _format_human_timestamp(raw_ts: str) -> str:
+    """将 ISO 时间戳（如 2026-12-26T09:53:55+00:00）整理为易读格式（2026-12-26 09:53）。"""
+    text = str(raw_ts or "").strip()
+    if not text:
+        return ""
+    if "T" in text:
+        date_part, rest = text.split("T", 1)
+        time_part = rest.split("+", 1)[0].split("Z", 1)[0][:5]
+        return f"{date_part} {time_part}" if time_part else date_part
+    return text
+
+
 def render_alert_card(
     rule_label: str,
     severity: str,
@@ -426,58 +472,61 @@ def render_alert_card(
     review_comment: str = "",
     reviewed_at: str = "",
 ) -> str:
-    """渲染强溯源风险告警卡片（含人工复核状态与说明，全量 html.escape 防 XSS）。"""
+    """渲染极简细线告警清单行（方案 A：去边框与胶囊堆砌，全量 html.escape 防 XSS）。"""
     sev_key = severity if severity in ("high", "medium", "clean", "denoised") else "medium"
-    badge_class = f"lg-badge-{sev_key}"
-    border_color = get_severity_color(sev_key)
-    badge_text = get_severity_label(sev_key)
+    sev_color = get_severity_color(sev_key)
+    sev_text = get_severity_label(sev_key)
 
     safe_rule = html.escape(str(rule_label))
     safe_summary = html.escape(str(summary))
     safe_vouchers = html.escape(str(vouchers_text))
     safe_rows = html.escape(str(rows_text))
     amt_html = (
-        f'<span class="lg-alert-amount" style="color:{border_color};">{html.escape(str(amount_text))}</span>'
+        f'<span class="lg-alert-amount">{html.escape(str(amount_text))}</span>'
         if amount_text
         else ""
     )
 
-    review_badge_map = {
-        "PENDING": ("待核查", "lg-badge-medium"),
-        "CONFIRMED": ("确认异常", "lg-badge-high"),
-        "FALSE_POSITIVE": ("已核实误报", "lg-badge-denoised"),
+    review_style_map = {
+        "PENDING": ("待核查", "#94A3B8"),
+        "CONFIRMED": ("确认异常", "#E11D48"),
+        "FALSE_POSITIVE": ("已核实误报", "#64748B"),
     }
-    rev_label, rev_cls = review_badge_map.get(str(review_status or "PENDING"), ("待核查", "lg-badge-medium"))
-    review_badge_html = f'<span class="lg-badge {rev_cls}">{rev_label}</span>'
+    rev_label, rev_color = review_style_map.get(
+        str(review_status or "PENDING"), ("待核查", "#94A3B8")
+    )
 
-    review_meta_parts: list[str] = []
+    review_parts: list[str] = [
+        f'<span style="color:{rev_color};font-weight:600;">{rev_label}</span>'
+    ]
     if str(reviewer or "").strip():
-        review_meta_parts.append(f"复核人：{html.escape(str(reviewer).strip())}")
-    if str(review_comment or "").strip():
-        review_meta_parts.append(f"说明：{html.escape(str(review_comment).strip())}")
-    if str(reviewed_at or "").strip():
-        review_meta_parts.append(html.escape(str(reviewed_at).strip()))
+        review_parts.append(html.escape(str(reviewer).strip()))
+    human_ts = _format_human_timestamp(reviewed_at)
+    if human_ts:
+        review_parts.append(html.escape(human_ts))
+    review_right_html = f'<span class="lg-alert-review">{" · ".join(review_parts)}</span>'
 
-    review_footer_html = (
-        f'<div style="margin-top:0.45rem;padding-top:0.4rem;border-top:1px dashed #E2E8F0;font-size:0.78rem;color:#64748B;">'
-        f'{" &nbsp;·&nbsp; ".join(review_meta_parts)}</div>'
-        if review_meta_parts
+    comment_html = (
+        f'<div class="lg-alert-comment">说明：{html.escape(str(review_comment).strip())}</div>'
+        if str(review_comment or "").strip()
         else ""
     )
 
     return (
-        f'<div class="lg-alert-card" style="border-left-color:{border_color};">'
+        f'<div class="lg-alert-card">'
         f'<div class="lg-alert-head">'
         f'<div class="lg-alert-head-left">'
-        f'<span class="lg-badge {badge_class}">{badge_text}</span>'
-        f"{review_badge_html}"
         f'<span class="lg-alert-rule">{safe_rule}</span>'
-        f'<span class="lg-alert-trace">凭证 {safe_vouchers} · {safe_rows}</span>'
+        f'<span class="lg-alert-sev" style="color:{sev_color};">· {sev_text}</span>'
         f"</div>"
         f"{amt_html}"
         f"</div>"
         f'<div class="lg-alert-summary">{safe_summary}</div>'
-        f"{review_footer_html}"
+        f'<div class="lg-alert-meta">'
+        f'<span class="lg-alert-trace">凭证 {safe_vouchers} · {safe_rows}</span>'
+        f"{review_right_html}"
+        f"</div>"
+        f"{comment_html}"
         f"</div>"
     )
 

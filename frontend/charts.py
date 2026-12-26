@@ -24,7 +24,7 @@ MUTED = "#64748B"
 SOFT_GRID = "#F1F5F9"
 
 
-def _apply_clean_layout(fig: go.Figure, height: int = 270) -> go.Figure:
+def _apply_clean_layout(fig: go.Figure, height: int = 240) -> go.Figure:
     fig.update_layout(
         height=height,
         margin={"l": 10, "r": 16, "t": 18, "b": 28},
@@ -110,7 +110,7 @@ def build_daily_trend_chart(daily_trend: list[dict[str, Any]]) -> go.Figure:
             )
         )
 
-    _apply_clean_layout(fig, height=270)
+    _apply_clean_layout(fig, height=240)
     fig.update_layout(margin={"l": 10, "r": 26, "t": 18, "b": 28})
     fig.update_yaxes(tickprefix="¥", automargin=True)
     fig.update_xaxes(nticks=5, automargin=True)
@@ -194,12 +194,21 @@ def build_department_bar_chart(departments: list[dict[str, Any]]) -> go.Figure:
             line_dash="dot",
             line_color="#475569",
             line_width=1.3,
-            annotation_text="部门均值",
-            annotation_position="top right",
-            annotation_font={"color": MUTED, "size": 10},
+        )
+        fig.add_annotation(
+            x=1.0,
+            xref="paper",
+            y=avg_val,
+            yref="y",
+            yshift=11,
+            xanchor="right",
+            text="部门均值",
+            showarrow=False,
+            bgcolor="rgba(255,255,255,0.88)",
+            font={"color": "#475569", "size": 10},
         )
 
-    _apply_clean_layout(fig, height=270)
+    _apply_clean_layout(fig, height=240)
     fig.update_layout(barmode="stack")
     fig.update_yaxes(tickprefix="¥", automargin=True)
     fig.update_xaxes(automargin=True)
@@ -253,7 +262,7 @@ def build_alert_rule_bar_chart(alerts: list[dict[str, Any]]) -> go.Figure:
             hovertemplate="<b>%{y}</b><br>命中：%{x} 项<extra></extra>",
         )
     )
-    _apply_clean_layout(fig, height=270)
+    _apply_clean_layout(fig, height=240)
     fig.update_layout(margin={"l": 10, "r": 36, "t": 18, "b": 28})
     fig.update_xaxes(dtick=1, automargin=True)
     fig.update_yaxes(automargin=True)

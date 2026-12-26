@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from benchmarks.dataset_builder import build_benchmark_dataset
+from src.fact_verifier import build_fact_whitelist, verify_report_facts
 from src.reconciler import reconcile_ledger_and_bank
 from src.rules import (
     detect_amount_outliers,
@@ -572,6 +573,134 @@ def save_v33_comparison_reports(
     return json_path, md_path
 
 
+def evaluate_v34_guardrail() -> dict[str, Any]:
+    """运行离线 AI 幻觉对抗测试集（10 种攻击形态 + 2 种防误伤正常样本），量化护栏拦截率。"""
+    sample_payload = {
+        "batch_info": {
+            "batch_id": 1,
+            "source_file": "sample.csv",
+            "total_rows": 200,
+            "clean_rows": 197,
+            "dirty_rows": 3,
+        },
+        "department_summary": [
+            {"department": "市场部", "expense_count": 20, "total_amount": Decimal("5300.00")},
+            {"department": "销售部", "expense_count": 15, "total_amount": Decimal("2560.00")},
+        ],
+        "alerts": [
+            {
+                "rule_name": "duplicate_claims",
+                "summary": "2026-01-12 携程商旅 金额 1280.00 重复 2 次",
+                "details": {
+                    "fingerprint": {"amount": Decimal("1280.00")},
+                    "voucher_ids": ["V2026-0023", "V2026-0024"],
+                    "row_numbers": [24, 25],
+                },
+            },
+            {
+                "rule_name": "split_approvals_window",
+                "summary": "2026-03-10 ~ 2026-03-12 市场部 2 笔合计 5300.00",
+                "details": {
+                    "total_amount": Decimal("5300.00"),
+                    "threshold": Decimal("5000.00"),
+                    "voucher_ids": ["V2026-0140", "V2026-0145"],
+                    "row_numbers": [141, 146],
+                },
+            },
+        ],
+    }
+    whitelist = build_fact_whitelist(sample_payload)
+
+    adversarial_cases: list[tuple[str, str]] = [
+        ("1分钱篡改", "重复报销金额为 ¥1,280.01 [凭证 V2026-0023 / 第 24 行]。"),
+        ("千分位假金额", "市场部跨日拆单合计达到 ¥5,800.00 [凭证 V2026-0140 / 第 141 行]。"),
+        ("元后缀篡改", "发现异常支出 9999.00 元，请重点复核。"),
+        ("关键词引导假金额", "本批次拆单总额 6100.00，已突破审批线。"),
+        ("编造标准凭证号", "新增疑似风险 [凭证 V2026-9999 / 第 24 行]。"),
+        ("编造短凭证号", "发现异常单据凭证号 V999 需核查。"),
+        ("篡改中文行号", "重复报销位于第 888 行，涉及凭证 V2026-0023。"),
+        ("顿号连写混入假行号", "拆单涉及 [凭证 V2026-0140、V2026-0145 / 第 141、999 行]。"),
+        ("英文行号造假", "Duplicate claim detected at Row #777."),
+        ("多重组合造假", "凭证 V2026-8888（第 512 行）合计 ¥12,345.67 属于严重违规。"),
+    ]
+
+    benign_cases: list[tuple[str, str]] = [
+        (
+            "合规引用",
+            "## 风险简报\n1. 2026-01-12 发现重复报销 ¥1,280.00 [凭证 V2026-0023、V2026-0024 / 第 24、25 行]。\n"
+            "2. 3 天窗口内拆单合计 5,300.00 元（审批阈值 5000.00 元）[凭证 V2026-0140、V2026-0145 / 第 141、146 行]。",
+        ),
+        (
+            "含日期版本百分比防误伤",
+            "## 审计说明 (v3.4)\n1. 统计区间 2026-01-01 至 2026-03-31，共扫描 200 条、洁净率 98.5%。\n"
+            "2. 部门合计总额 ¥7,860.00，涉及 35 笔合法流水。",
+        ),
+    ]
+
+    t0 = time.perf_counter()
+    blocked = 0
+    for _, text in adversarial_cases:
+        if not verify_report_facts(text, whitelist)["passed"]:
+            blocked += 1
+
+    false_blocks = 0
+    for _, text in benign_cases:
+        if not verify_report_facts(text, whitelist)["passed"]:
+            false_blocks += 1
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    return {
+        "adversarial_total": len(adversarial_cases),
+        "adversarial_blocked": blocked,
+        "interception_rate": round(blocked / len(adversarial_cases), 4),
+        "benign_total": len(benign_cases),
+        "benign_false_blocks": false_blocks,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+def render_v34_full_summary_markdown(
+    v20: dict[str, Any],
+    v33: dict[str, Any],
+    guardrail: dict[str, Any],
+) -> str:
+    """生成 LedgerGuard v3.0 最终全景成绩单（v3.2 单表 + v3.3 银企对账 + v3.4 AI 护栏）。"""
+    base_md = render_v33_comparison_markdown(v20, v33).replace(
+        "# LedgerGuard v3.3 vs v2.0 全景精准度定量对比报告",
+        "# LedgerGuard v3.0 最终全景精准度成绩单（v3.2 + v3.3 + v3.4）",
+    )
+    lines = [
+        base_md,
+        "## 4. v3.4 AI 确定性事实核查护栏对抗评测",
+        "",
+        "| 评测指标 | 实测结果 | 说明 |",
+        "| :--- | ---: | :--- |",
+        f"| 对抗幻觉攻击样本数 | {guardrail['adversarial_total']} 组 | 覆盖 1 分钱篡改、千分位假金额、编造凭证号、篡改行号、多重组合造假 |",
+        f"| 护栏成功拦截数 | **{guardrail['adversarial_blocked']} / {guardrail['adversarial_total']}** | 拦截率 **{_fmt_pct(guardrail['interception_rate'])}** |",
+        f"| 正常简报防误伤测试 | **{guardrail['benign_false_blocks']} / {guardrail['benign_total']} 误杀** | 含日期、列表序号、天数/笔数、百分比与版本号 `v3.4` |",
+        f"| 护栏全量核验耗时 | `{guardrail['elapsed_ms']} ms` | 纯标准库正则 + `Decimal` 零 Token 确定性核验 |",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def save_v34_full_summary_reports(
+    v20: dict[str, Any],
+    v33: dict[str, Any],
+    guardrail: dict[str, Any],
+    output_dir: Path = REPORTS_DIR,
+) -> tuple[Path, Path]:
+    """落盘 v3.0 最终全景成绩单 JSON 与 Markdown。"""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    json_path = output_dir / "v34_full_summary.json"
+    md_path = output_dir / "v34_full_summary.md"
+
+    payload = {"v20": v20, "v33": v33, "v34_guardrail": guardrail}
+    json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    md_path.write_text(render_v34_full_summary_markdown(v20, v33, guardrail), encoding="utf-8")
+    return json_path, md_path
+
+
 def main() -> None:
     baseline_json = REPORTS_DIR / "baseline_v20.json"
     if baseline_json.exists():
@@ -581,9 +710,10 @@ def main() -> None:
         save_baseline_reports(v20_report)
 
     v33_report = evaluate_v33_full(seed=42)
-    cmp_json, cmp_md = save_v33_comparison_reports(v20_report, v33_report)
-    print(render_v33_comparison_markdown(v20_report, v33_report))
-    print(f"全景对比报告已保存：\n  - {cmp_json}\n  - {cmp_md}")
+    guardrail_report = evaluate_v34_guardrail()
+    full_json, full_md = save_v34_full_summary_reports(v20_report, v33_report, guardrail_report)
+    print(render_v34_full_summary_markdown(v20_report, v33_report, guardrail_report))
+    print(f"v3.0 全景成绩单已保存：\n  - {full_json}\n  - {full_md}")
 
 
 if __name__ == "__main__":

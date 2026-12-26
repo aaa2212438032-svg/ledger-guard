@@ -100,8 +100,20 @@ class EvidenceRef(BaseModel):
     row_numbers: list[int]
 
 
+class ReportVerification(BaseModel):
+    """大模型简报后置确定性事实核查护栏结果（v3.4）。"""
+
+    status: str = Field(..., description="PASSED / CORRECTED / FLAGGED / SKIPPED")
+    attempts: int = 1
+    checked_vouchers_count: int = 0
+    checked_rows_count: int = 0
+    checked_amounts_count: int = 0
+    issues: list[str] = Field(default_factory=list)
+    initial_issues: list[str] = Field(default_factory=list)
+
+
 class BatchReportResponse(BaseModel):
-    """大模型生成的批次风险简报响应（含不可篡改的溯源证据清单）。"""
+    """大模型生成的批次风险简报响应（含不可篡改的溯源证据清单与确定性护栏核验结果）。"""
 
     batch_id: int
     source_file: str
@@ -110,6 +122,7 @@ class BatchReportResponse(BaseModel):
     report_markdown: str
     evidence_refs: list[EvidenceRef]
     generated_at: str
+    verification: ReportVerification | None = None
 
 
 class ExpenseRecordItem(BaseModel):

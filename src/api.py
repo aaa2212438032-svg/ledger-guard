@@ -47,6 +47,7 @@ from src.schemas import (
     ReconciliationItem,
     ReconciliationResponse,
     ReconciliationSummary,
+    ReportVerification,
     UploadAuditResponse,
 )
 from src.storage import (
@@ -445,6 +446,11 @@ def create_batch_report(
         report_markdown=report_data["report_markdown"],
         evidence_refs=[EvidenceRef(**ref) for ref in report_data["evidence_refs"]],
         generated_at=report_data["generated_at"],
+        verification=(
+            ReportVerification(**report_data["verification"])
+            if report_data.get("verification") is not None
+            else None
+        ),
     )
 
 

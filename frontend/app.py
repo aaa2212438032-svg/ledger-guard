@@ -190,7 +190,7 @@ with st.sidebar:
             <span class="lg-brand-mark">LG</span>
             <div>
                 <div class="lg-brand-name">LedgerGuard</div>
-                <div class="lg-brand-sub">财务审计风控工作台 · v3.3</div>
+                <div class="lg-brand-sub">财务审计风控工作台 · v3.4</div>
             </div>
         </div>
         """,
@@ -848,7 +848,7 @@ with tab_raw:
             raw_severities.append(sev)
 
         with r4:
-            st.markdown("<div style='height:1.72rem;'></div>", unsafe_allow_html=True)
+            st.markdown("<div style='height:1.86rem;'></div>", unsafe_allow_html=True)
             if raw_rows:
                 buf = io.StringIO()
                 writer = csv.DictWriter(buf, fieldnames=list(raw_rows[0].keys()))
@@ -930,6 +930,47 @@ with tab_ai:
                 """,
                 unsafe_allow_html=True,
             )
+
+            verification = ai_report.get("verification")
+            if isinstance(verification, dict):
+                v_status = str(verification.get("status", "PASSED"))
+                v_cnt = int(verification.get("checked_vouchers_count", 0))
+                r_cnt = int(verification.get("checked_rows_count", 0))
+                a_cnt = int(verification.get("checked_amounts_count", 0))
+                stats_txt = f"已核对 {v_cnt} 个凭证号 · {r_cnt} 个行号 · {a_cnt} 处金额"
+
+                if v_status == "PASSED":
+                    st.markdown(
+                        f'<div style="margin-bottom:0.75rem;padding:0.65rem 0.9rem;border-radius:8px;'
+                        f'background:#ECFDF5;border:1px solid #A7F3D0;color:#059669;font-size:0.84rem;font-weight:600;">'
+                        f'确定性事实核验通过 &nbsp;·&nbsp; <span style="font-weight:500;">{html.escape(stats_txt)}，零幻觉</span></div>',
+                        unsafe_allow_html=True,
+                    )
+                elif v_status == "CORRECTED":
+                    st.markdown(
+                        f'<div style="margin-bottom:0.55rem;padding:0.65rem 0.9rem;border-radius:8px;'
+                        f'background:#FFFBEB;border:1px solid #FDE68A;color:#D97706;font-size:0.84rem;font-weight:600;">'
+                        f'护栏已拦截初稿幻觉并自动纠偏通过 &nbsp;·&nbsp; <span style="font-weight:500;">{html.escape(stats_txt)}</span></div>',
+                        unsafe_allow_html=True,
+                    )
+                    init_issues = verification.get("initial_issues") or []
+                    if init_issues:
+                        with st.expander(f"查看初稿被拦截的 {len(init_issues)} 项幻觉详情", expanded=False):
+                            for iss in init_issues:
+                                st.markdown(f"- {html.escape(str(iss))}")
+                elif v_status == "FLAGGED":
+                    cur_issues = verification.get("issues") or []
+                    items_html = "".join(
+                        f"<li>{html.escape(str(iss))}</li>" for iss in cur_issues
+                    )
+                    st.markdown(
+                        f'<div style="margin-bottom:0.75rem;padding:0.75rem 0.95rem;border-radius:8px;'
+                        f'background:#FFF1F2;border:1px solid #FECDD3;color:#E11D48;font-size:0.84rem;">'
+                        f'<div style="font-weight:700;margin-bottom:0.35rem;">发现未在账本中核实的表述，请人工复核</div>'
+                        f'<ul style="margin:0;padding-left:1.2rem;line-height:1.55;">{items_html}</ul></div>',
+                        unsafe_allow_html=True,
+                    )
+
             st.markdown(str(ai_report.get("report_markdown", "")))
 
         with rep_right:
@@ -1004,6 +1045,7 @@ with tab_recon:
 
     opt_c1, opt_c2, _ = st.columns([1.4, 1.1, 2.5], gap="medium")
     with opt_c1:
+        st.markdown("<div style='height:1.68rem;'></div>", unsafe_allow_html=True)
         enable_consolidated = st.checkbox(
             "启用 N 对 1 合并付款核销",
             value=True,
@@ -1193,6 +1235,19 @@ with tab_recon:
                 return styles
 
             styled_recon = df_recon.style.apply(_style_recon_status, subset=["对账状态"])
-            st.dataframe(styled_recon, use_container_width=True, hide_index=True, height=460)
+            st.dataframe(
+                styled_recon,
+                use_container_width=True,
+                hide_index=True,
+                height=460,
+                column_config={
+                    "对账状态": st.column_config.TextColumn("对账状态", width="small"),
+                    "凭证号": st.column_config.TextColumn("凭证号", width="medium"),
+                    "银行流水号": st.column_config.TextColumn("银行流水号", width="medium"),
+                    "日期（账/银）": st.column_config.TextColumn("日期（账/银）", width="medium"),
+                    "对手方": st.column_config.TextColumn("对手方", width="medium"),
+                    "核对说明": st.column_config.TextColumn("核对说明", width="large"),
+                },
+            )
         else:
             st.success("当前筛选条件下无对应记录。")
