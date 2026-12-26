@@ -1,9 +1,9 @@
 """Plotly 真实业务图表层（严格遵循统一语义配色，严禁虚构维度或对离散类别画折线）。
 
 配色规范：
-- 正常 / 合规金额：钴蓝 `#1A56FF`
-- 高危涉险：警示玫红 `#E11D48`
-- 中危规则：琥珀黄 `#D97706`
+- 正常 / 未见异常金额：钴蓝 `#1A56FF`
+- 高风险涉险：警示玫红 `#E11D48`
+- 中风险规则：琥珀黄 `#D97706`
 """
 
 from __future__ import annotations
@@ -86,7 +86,7 @@ def build_daily_trend_chart(daily_trend: list[dict[str, Any]]) -> go.Figure:
             hovertemplate=(
                 "<b>%{x}</b><br>"
                 "当日总额：¥%{customdata[0]}<br>"
-                "当日涉险：¥%{customdata[1]}"
+                "当日例外金额：¥%{customdata[1]}"
                 "<extra></extra>"
             ),
             name="当日总额",
@@ -105,8 +105,8 @@ def build_daily_trend_chart(daily_trend: list[dict[str, Any]]) -> go.Figure:
                 mode="markers",
                 marker={"color": ROSE, "size": 7, "line": {"color": "#FFFFFF", "width": 1.2}},
                 customdata=risk_labels,
-                hovertemplate="<b>%{x}</b><br>涉险金额：¥%{customdata}<extra></extra>",
-                name="涉险高峰",
+                hovertemplate="<b>%{x}</b><br>例外金额：¥%{customdata}<extra></extra>",
+                name="异常时点",
             )
         )
 
@@ -118,7 +118,7 @@ def build_daily_trend_chart(daily_trend: list[dict[str, Any]]) -> go.Figure:
 
 
 def build_department_bar_chart(departments: list[dict[str, Any]]) -> go.Figure:
-    """中栏：「各部门合规金额 vs. 涉险金额堆叠柱状图」（100% 真实去重数据 + 均值虚线）。"""
+    """中栏：「各部门未见异常金额与例外事项金额对比堆叠柱状图」（100% 真实去重数据 + 均值虚线）。"""
     fig = go.Figure()
     if not departments:
         _apply_clean_layout(fig, height=270)
@@ -161,12 +161,12 @@ def build_department_bar_chart(departments: list[dict[str, Any]]) -> go.Figure:
             customdata=customdata,
             hovertemplate=(
                 "<b>%{x}</b><br>"
-                "合法总额：¥%{customdata[0]}（%{customdata[3]} 笔）<br>"
-                "合规金额：¥%{customdata[1]}<br>"
-                "涉险金额：¥%{customdata[2]}"
+                "总体金额：¥%{customdata[0]}（%{customdata[3]} 笔）<br>"
+                "未见异常：¥%{customdata[1]}<br>"
+                "例外事项：¥%{customdata[2]}"
                 "<extra></extra>"
             ),
-            name="合规金额",
+            name="未见异常",
         )
     )
     fig.add_trace(
@@ -178,12 +178,12 @@ def build_department_bar_chart(departments: list[dict[str, Any]]) -> go.Figure:
             customdata=customdata,
             hovertemplate=(
                 "<b>%{x}</b><br>"
-                "合法总额：¥%{customdata[0]}（%{customdata[3]} 笔）<br>"
-                "合规金额：¥%{customdata[1]}<br>"
-                "涉险金额：¥%{customdata[2]}"
+                "总体金额：¥%{customdata[0]}（%{customdata[3]} 笔）<br>"
+                "未见异常：¥%{customdata[1]}<br>"
+                "例外事项：¥%{customdata[2]}"
                 "<extra></extra>"
             ),
-            name="涉险金额",
+            name="例外事项",
         )
     )
 
@@ -216,12 +216,12 @@ def build_department_bar_chart(departments: list[dict[str, Any]]) -> go.Figure:
 
 
 def build_alert_rule_bar_chart(alerts: list[dict[str, Any]]) -> go.Figure:
-    """右栏：「5 类规则命中分布」横向条形图（按风险等级与数量排序，高危玫红/中危琥珀）。"""
+    """右栏：「审计程序例外事项分布」横向条形图（按风险等级与数量排序，高风险玫红/中风险琥珀）。"""
     fig = go.Figure()
     if not alerts:
         _apply_clean_layout(fig, height=270)
         fig.add_annotation(
-            text="当前参数下 0 风险告警",
+            text="当前参数下未见审计疑点",
             xref="paper",
             yref="paper",
             x=0.5,
@@ -232,7 +232,7 @@ def build_alert_rule_bar_chart(alerts: list[dict[str, Any]]) -> go.Figure:
         return fig
 
     counter = Counter(str(item.get("rule_name", "unknown")) for item in alerts)
-    # 升序排列让高危且数量最多的规则显示在最上方
+    # 升序排列让高风险且数量最多的规则显示在最上方
     sev_priority = {"high": 1, "medium": 0}
     sorted_items = sorted(
         counter.items(),

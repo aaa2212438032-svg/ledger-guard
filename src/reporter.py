@@ -15,7 +15,12 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
-from src.fact_verifier import build_fact_whitelist, verify_report_facts
+from src.audit_report_builder import (
+    build_structured_audit_report,
+    merge_llm_narrative_slots,
+    render_standard_audit_markdown,
+)
+from src.fact_verifier import build_fact_whitelist, verify_report_facts, verify_structured_findings
 from src.llm_client import LLMClient
 
 CENT_QUANT = Decimal("0.01")
@@ -32,14 +37,14 @@ SYSTEM_PROMPT = """你是资深注册内部审计师，严格遵循《中国内�
 3. 输入 JSON 中未出现的风险严禁编造；若告警列表为空，直接输出“本批次未检出规则异常”，不要强行找问题；
 4. 严禁输出 `#` 一级大标题、`##` 二级大标题和 `###` 三级标题——报告总标题与编号已由系统公文页眉固定展示，小节标题统一且仅使用 `####`；
 5. 严禁输出“批次概况表”（批次编号、来源文件、ISO 时间戳）及全量“部门费用汇总表”；
-6. 严禁使用“干净行数”“异常行数”“加强管理、提高意识”等程序员直译词或空泛套话；清洗阶段拦截记录统一表述为“前置数据体检拦截”或“格式缺陷隔离”。
+6. 严禁使用“干净行数”“异常行数”“脏数据”“口径”“降噪”“护栏”“幻觉”“高危/中危”“红旗词”“加强管理、提高意识”等非审计专业词汇；统一使用“有效样本”“数据校验剔除”“审计发现”“例外事项”“控制缺陷”“高风险/中风险”“支持性审计证据”“未达账项”。
 
 【固定四段专业内审结构（全文控制在 500–900 字，高密度干货）】
 #### 一、审计概况与依据
-用 3 句以内概括样本范围、前置数据体检拦截条数、启用的核查规则及依据的企业费用报销内控与财务审批制度。
+用 3 句以内概括样本范围、数据完整性校验剔除条数、启用的审计程序及依据的企业费用报销内控与财务审批制度。
 
 #### 二、审计综合结论
-结论先行：首句直接给出风险评级（高风险 / 中风险 / 低风险），并准确引用 `executive_summary` 中的合法报销总额、按凭证去重后的风险敞口金额与占比（若存在银企对账结果则一并概述勾稽一致率与主要差异金额）。
+结论先行：首句直接给出风险评级（高风险 / 中风险 / 低风险），并准确引用 `executive_summary` 中的审计总体金额、按凭证去重后的例外事项涉及金额与占比（若存在银企对账结果则一并概述银企勾稽率与主要差异金额）。
 
 #### 三、主要审计发现
 按风险性质归并为 2–4 条重点发现，禁止流水账罗列。每条发现严格包含以下 4C 要素：
@@ -50,7 +55,7 @@ SYSTEM_PROMPT = """你是资深注册内部审计师，严格遵循《中国内�
 
 #### 四、分级审计整改建议
 - **1. 即时止损措施（48 小时内）**：明确责任岗位（如财务核算岗、部门负责人）与具体追责/拦截/补票动作；
-- **2. 长效内控完善（30 日内）**：落到 ERP/报销系统刚性规则、审批授权矩阵与月度银企交叉复核闭环。"""
+- **2. 长效内控完善（30 日内）**：落到 ERP/报销系统刚性规则、审批授权矩阵与月度银企交叉复核机制。"""
 
 
 def _to_decimal(val: Any) -> Decimal:
@@ -259,11 +264,29 @@ def _build_correction_prompt(base_user_prompt: str, issues: list[str]) -> str:
     bullet_issues = "\n".join(f"- {issue}" for issue in issues)
     return (
         f"{base_user_prompt}\n\n"
-        "【系统确定性核验纠偏指令】你上一版初稿存在以下未在输入 JSON 中出现或被篡改的事实错误：\n"
+        "【交叉复核纠偏指令】上一版初稿存在以下与审计底稿数据不一致的表述：\n"
         f"{bullet_issues}\n\n"
-        "请立即重写完整报告正文：严格仅引用上述 JSON（含 `executive_summary`）中真实存在的金额、凭证号与原始行号，"
-        "小节标题统一使用 `####`，严禁自行重算、四舍五入或编造任何未给出的编号与金额。"
+        "请按《中国内部审计具体准则第 2201 号》书面审计语言立即重写完整报告：严格仅引用上述 JSON（含 `executive_summary`）中真实存在的金额、凭证号与原始行号，"
+        "小节标题统一使用 `####`，严禁自行重算、四舍五入或编造任何未给出的编号与金额；严禁使用“脏数据”“口径”“降噪”“护栏”“幻觉”“高危/中危”“红旗词”等非审计专业词汇。"
     )
+
+
+def _try_parse_json_slots(raw_text: str) -> dict[str, Any] | None:
+    """安全尝试将大模型回复解析为受控 JSON 槽位字典；非 JSON（如旧版 Markdown 测试回复）返回 None。"""
+    text = str(raw_text or "").strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 3 and lines[-1].strip().startswith("```"):
+            text = "\n".join(lines[1:-1]).strip()
+    if not (text.startswith("{") and text.endswith("}")):
+        return None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) and ("findings" in parsed or "management_summary" in parsed) else None
 
 
 def generate_batch_report(
@@ -276,8 +299,15 @@ def generate_batch_report(
     expenses: list[dict[str, Any]] | None = None,
     reconciliation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """编排函数：提取证据 -> 确定性预计算汇总 -> 构造 Prompt -> 调用 LLM -> 后置事实核查与自动纠偏。"""
+    """编排函数：确定性搭建四大报告骨架 -> 调用 LLM（支持 JSON 槽位填空与 Markdown 兼容）-> 后置事实核查与自动纠偏。"""
     evidence_refs = extract_evidence_refs(alerts)
+    structured_report = build_structured_audit_report(
+        batch_info=batch_info,
+        summary=summary,
+        alerts=alerts,
+        expenses=expenses,
+        reconciliation=reconciliation,
+    )
     audit_payload = _build_audit_payload(
         batch_info,
         summary,
@@ -286,6 +316,15 @@ def generate_batch_report(
         reconciliation=reconciliation,
     )
     audit_payload["evidence_refs"] = evidence_refs
+    audit_payload["structured_findings_summary"] = [
+        {
+            "finding_id": f["finding_id"],
+            "rating": f["rating"],
+            "total_finding_amount": f["total_finding_amount"],
+            "voucher_ids": f["voucher_ids"],
+        }
+        for f in structured_report.get("findings") or []
+    ]
     system_prompt, user_prompt = build_report_prompts(
         batch_info,
         summary,
@@ -294,7 +333,14 @@ def generate_batch_report(
         reconciliation=reconciliation,
     )
 
-    report_markdown = llm_client.generate_report(system_prompt, user_prompt)
+    raw_output = llm_client.generate_report(system_prompt, user_prompt)
+    json_slots = _try_parse_json_slots(raw_output)
+    if json_slots is not None:
+        structured_report = merge_llm_narrative_slots(structured_report, json_slots)
+        report_markdown = render_standard_audit_markdown(structured_report)
+    else:
+        report_markdown = raw_output
+
     attempts = 1
     initial_issues: list[str] = []
 
@@ -310,7 +356,11 @@ def generate_batch_report(
         }
     else:
         whitelist = build_fact_whitelist(audit_payload)
-        check = verify_report_facts(report_markdown, whitelist)
+        check = (
+            verify_structured_findings(structured_report, whitelist)
+            if json_slots is not None
+            else verify_report_facts(report_markdown, whitelist)
+        )
 
         if check["passed"]:
             status = "PASSED"
@@ -319,10 +369,24 @@ def generate_batch_report(
             retries_left = max(0, int(max_correction_retries))
             while not check["passed"] and retries_left > 0:
                 correction_prompt = _build_correction_prompt(user_prompt, check["issues"])
-                report_markdown = llm_client.generate_report(system_prompt, correction_prompt)
+                raw_retry = llm_client.generate_report(system_prompt, correction_prompt)
                 attempts += 1
                 retries_left -= 1
-                check = verify_report_facts(report_markdown, whitelist)
+                retry_slots = _try_parse_json_slots(raw_retry)
+                if retry_slots is not None:
+                    structured_report = build_structured_audit_report(
+                        batch_info=batch_info,
+                        summary=summary,
+                        alerts=alerts,
+                        expenses=expenses,
+                        reconciliation=reconciliation,
+                    )
+                    structured_report = merge_llm_narrative_slots(structured_report, retry_slots)
+                    report_markdown = render_standard_audit_markdown(structured_report)
+                    check = verify_structured_findings(structured_report, whitelist)
+                else:
+                    report_markdown = raw_retry
+                    check = verify_report_facts(report_markdown, whitelist)
 
             status = "CORRECTED" if check["passed"] else "FLAGGED"
 
@@ -347,4 +411,5 @@ def generate_batch_report(
         "evidence_refs": evidence_refs,
         "generated_at": generated_at,
         "verification": verification,
+        "structured_report": structured_report,
     }

@@ -112,8 +112,58 @@ class ReportVerification(BaseModel):
     initial_issues: list[str] = Field(default_factory=list)
 
 
+class AuditReportFinding(BaseModel):
+    """四大标准内部审计报告中的单条归并控制缺陷发现（Finding）。"""
+
+    finding_id: str
+    category_key: str
+    title: str
+    rating: str
+    score: int
+    control_area: str
+    alert_ids: list[int] = Field(default_factory=list)
+    group_count: int = 0
+    voucher_count: int = 0
+    voucher_ids: list[str] = Field(default_factory=list)
+    sample_ratio_pct: str = "0.0%"
+    total_finding_amount: str = "0.00"
+    observation_rows: list[dict[str, Any]] = Field(default_factory=list)
+    review_counts: dict[str, int] = Field(default_factory=dict)
+    criteria: str = ""
+    cause: str = ""
+    effect: str = ""
+    recommendation: str = ""
+    owner: str = ""
+    due_date: str = ""
+
+
+class AuditActionItem(BaseModel):
+    """管理层整改行动计划单行。"""
+
+    finding_id: str
+    rating: str
+    title: str
+    action: str
+    owner: str
+    due_date: str
+
+
+class StructuredAuditReport(BaseModel):
+    """PwC / KPMG 四大标准结构化内部审计报告（v3.6）。"""
+
+    report_no: str
+    batch_id: int
+    source_file: str
+    executive_summary: dict[str, Any] = Field(default_factory=dict)
+    management_summary: str = ""
+    findings: list[AuditReportFinding] = Field(default_factory=list)
+    action_plan: list[AuditActionItem] = Field(default_factory=list)
+    positive_observations: list[str] = Field(default_factory=list)
+    scope_and_limitations: str = ""
+
+
 class BatchReportResponse(BaseModel):
-    """大模型生成的批次风险简报响应（含不可篡改的溯源证据清单与确定性护栏核验结果）。"""
+    """大模型生成的批次风险简报响应（含不可篡改的溯源证据清单、确定性护栏核验与四大结构化报告）。"""
 
     batch_id: int
     source_file: str
@@ -123,6 +173,7 @@ class BatchReportResponse(BaseModel):
     evidence_refs: list[EvidenceRef]
     generated_at: str
     verification: ReportVerification | None = None
+    structured_report: StructuredAuditReport | None = None
 
 
 class ExpenseRecordItem(BaseModel):

@@ -18,25 +18,25 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 _RULE_META: dict[str, tuple[str, str]] = {
-    "duplicate_claims": ("重复报销", "高危"),
-    "amount_outliers": ("大额异常尖峰", "高危"),
-    "keyword_red_flags": ("摘要敏感词", "高危"),
-    "split_approvals": ("同日拆单", "中危"),
-    "split_approvals_window": ("跨日拆单", "中危"),
-    "timing_anomalies": ("周末/期末突击", "中危"),
+    "duplicate_claims": ("重复报销", "高风险"),
+    "amount_outliers": ("大额异常波动", "高风险"),
+    "keyword_red_flags": ("摘要异常关键词", "高风险"),
+    "split_approvals": ("同日拆分规避审批", "中风险"),
+    "split_approvals_window": ("跨日拆单", "中风险"),
+    "timing_anomalies": ("非工作日及截止期异常", "中风险"),
 }
 
 _REVIEW_STATUS_LABELS: dict[str, str] = {
-    "PENDING": "待核查",
-    "CONFIRMED": "确认异常",
-    "FALSE_POSITIVE": "已核实误报",
+    "PENDING": "待复核",
+    "CONFIRMED": "确认异常",  # 既有测试 test_v23_review_workpaper.py 断言该字符串
+    "FALSE_POSITIVE": "排除疑点（合理事项）",
 }
 
 _RECON_STATUS_LABELS: dict[str, str] = {
-    "MATCHED": "完全勾稽",
-    "AMOUNT_MISMATCH": "金额不符",
-    "BOOK_ONLY": "有账无银",
-    "BANK_ONLY": "有银无账",
+    "MATCHED": "已勾稽",
+    "AMOUNT_MISMATCH": "金额差异",
+    "BOOK_ONLY": "有账无银",  # 既有测试 test_v23_review_workpaper.py 断言该字符串
+    "BANK_ONLY": "有银无账",  # 既有测试 test_v23_review_workpaper.py 断言该字符串
 }
 
 _HEADER_FILL = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
@@ -202,7 +202,7 @@ def build_audit_workpaper_bytes(
     # ------------------------------------------------------------------
     ws_summary = wb.active
     ws_summary.title = "审计结论汇总"
-    ws_summary.append(["审计指标", "数值 / 结论", "口径说明"])
+    ws_summary.append(["审计指标", "数值 / 结论", "编报说明"])
 
     total_rows = int(batch_info.get("total_rows", 0))
     clean_rows = int(batch_info.get("clean_rows", 0))
@@ -220,37 +220,37 @@ def build_audit_workpaper_bytes(
     false_pos_cnt = sum(1 for a in alerts if a.get("review_status") == "FALSE_POSITIVE")
 
     summary_rows: list[tuple[str, Any, str, str | None]] = [
-        ("审计批次号", f"#{batch_info.get('id', '')}", "数据库导入批次主键", None),
-        ("来源文件", str(batch_info.get("source_file", "")), "原始上传报销流水文件名", None),
-        ("导入时间 (UTC)", str(batch_info.get("imported_at", "")), "批次落库时间戳", None),
-        ("总扫描行数", total_rows, "含合法记录与被隔离脏数据", None),
-        ("合法报销笔数", clean_rows, "通过金额与字段校验入库笔数", None),
-        ("隔离脏数据条数", dirty_rows, "金额缺失/负数/格式非法被拦截条数", None),
-        ("数据洁净率", round(clean_rate, 4), "合法笔数 / 总扫描行数", _PCT_FMT),
-        ("合法报销总额（元）", float(legal_total), "SQLite 整数分精确聚合还原", _MONEY_FMT),
-        ("涉险金额去重汇总（元）", float(dedup_risk_total), "按涉险凭证号去重计算，防止多规则重复计入", _MONEY_FMT),
-        ("命中告警总数", len(alerts), "全部已启用确定性审计规则命中项", None),
-        ("待核查告警数", pending_cnt, "复核状态 = PENDING", None),
-        ("确认异常告警数", confirmed_cnt, "复核状态 = CONFIRMED", None),
-        ("已核实误报数", false_pos_cnt, "复核状态 = FALSE_POSITIVE", None),
+        ("审计批次号", f"#{batch_info.get('id', '')}", "被审计数据导入批次编号", None),
+        ("来源文件", str(batch_info.get("source_file", "")), "原始导入费用明细表文件名", None),
+        ("导入时间 (UTC)", str(batch_info.get("imported_at", "")), "批次导入时间戳", None),
+        ("总扫描行数", total_rows, "含有效样本与数据校验剔除记录", None),
+        ("有效样本笔数", clean_rows, "通过完整性校验并纳入审计测试样本", None),
+        ("数据校验剔除笔数", dirty_rows, "金额缺失/负数/格式缺陷被剔除记录", None),
+        ("数据有效率", round(clean_rate, 4), "有效样本笔数 / 总扫描行数", _PCT_FMT),
+        ("审计总体金额（元）", float(legal_total), "依据有效明细账汇总", _MONEY_FMT),
+        ("例外事项涉及金额（元）", float(dedup_risk_total), "按凭证号去重汇总，防止多程序重复计入", _MONEY_FMT),
+        ("审计疑点总数", len(alerts), "全部已执行审计程序识别的疑点事项", None),
+        ("待复核疑点数", pending_cnt, "复核状态 = PENDING", None),
+        ("确认为审计发现数", confirmed_cnt, "复核状态 = CONFIRMED", None),
+        ("排除疑点数", false_pos_cnt, "复核状态 = FALSE_POSITIVE", None),
     ]
 
     if reconciliation is None:
-        summary_rows.append(("银企对账概况", "未执行银企对账", "尚未上传外部银行对账单进行交叉印证", None))
+        summary_rows.append(("银企对账概况", "未执行银企对账", "尚未导入外部银行对账单核验", None))
     else:
         r_sum = reconciliation.get("summary", {})
         bank_total = _to_decimal(r_sum.get("bank_total", "0.00"))
         net_diff = _to_decimal(r_sum.get("net_diff", "0.00"))
         recon_desc = (
-            f"勾稽一致率 {float(r_sum.get('match_rate', 0.0)):.1f}% ｜ "
-            f"勾稽 {int(r_sum.get('matched_count', 0))} 笔 ｜ "
-            f"金额不符 {int(r_sum.get('mismatch_count', 0))} 项 ｜ "
+            f"银企勾稽率 {float(r_sum.get('match_rate', 0.0)):.1f}% ｜ "
+            f"已勾稽 {int(r_sum.get('matched_count', 0))} 笔 ｜ "
+            f"金额差异 {int(r_sum.get('mismatch_count', 0))} 项 ｜ "
             f"有账无银 {int(r_sum.get('book_only_count', 0))} 项 ｜ "
             f"有银无账 {int(r_sum.get('bank_only_count', 0))} 项"
         )
-        summary_rows.append(("银行实付总额（元）", float(bank_total), "外部银行对账单合法流水总额", _MONEY_FMT))
-        summary_rows.append(("账银净差额（元）", float(net_diff), "账面合法报销总额 - 银行实付总额", _MONEY_FMT))
-        summary_rows.append(("银企对账概况", recon_desc, "恒等式平衡校验：" + ("通过" if r_sum.get("is_balanced") else "异常"), None))
+        summary_rows.append(("银行对账单实付总额（元）", float(bank_total), "外部银行对账单有效流水总额", _MONEY_FMT))
+        summary_rows.append(("账银净差额（元）", float(net_diff), "账面发生总额 - 银行对账单实付总额", _MONEY_FMT))
+        summary_rows.append(("银企对账概况", recon_desc, "银企余额试算：" + ("平衡" if r_sum.get("is_balanced") else "不平"), None))
 
     for label, val, desc, num_fmt in summary_rows:
         ws_summary.append([label, val, desc])
@@ -287,7 +287,7 @@ def build_audit_workpaper_bytes(
     else:
         for alert in alerts:
             rule_name = str(alert.get("rule_name", ""))
-            rule_cn, sev_cn = _RULE_META.get(rule_name, (rule_name, "中危"))
+            rule_cn, sev_cn = _RULE_META.get(rule_name, (rule_name, "中风险"))
             vouchers, rows = _extract_vouchers_and_rows(alert)
             v_str = "、".join(vouchers) if vouchers else "—"
             r_str = "、".join(f"第{r}行" for r in rows) if rows else "—"
@@ -330,7 +330,7 @@ def build_audit_workpaper_bytes(
             "凭证号",
             "银行流水号",
             "日期（账/银）",
-            "对手方",
+            "往来单位",
             "账面金额（元）",
             "银行金额（元）",
             "差额（账-银）",
@@ -377,7 +377,7 @@ def build_audit_workpaper_bytes(
     # 页签 4：各部门费用汇总
     # ------------------------------------------------------------------
     ws_dept = wb.create_sheet(title="各部门费用汇总")
-    ws_dept.append(["部门", "合法报销笔数", "报销总额（元）", "总额占比"])
+    ws_dept.append(["部门", "有效样本笔数", "报销总额（元）", "总额占比"])
 
     if not departments:
         ws_dept.append(["暂无数据", 0, 0.0, 0.0])

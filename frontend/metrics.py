@@ -1,6 +1,6 @@
 """前端纯计算与财务去重指标层（只用 Python 标准库 + Decimal，与后端完全解耦）。
 
-核心财务口径：
+核心财务规则：
 - 涉险金额（风险敞口）严格按 `voucher_id`（缺失时回退 `row_number`）去重汇总，
   同一张凭证同时命中多条规则时，金额只计入一次，杜绝重复统计。
 - 所有金额计算均使用 `Decimal`，严禁退回 `float` 产生精度漂移。
@@ -67,7 +67,7 @@ def calculate_risk_exposure(
     alerts: list[dict[str, Any]],
     selected_departments: list[str] | None = None,
 ) -> dict[str, Any]:
-    """按凭证去重计算全局与各部门的合规金额、涉险金额（风险敞口）、按日走势与 Top 3 优先队列。"""
+    """按凭证去重计算全局与各部门的未见异常金额、例外事项涉及金额（风险敞口）、按日走势与 Top 3 优先队列。"""
     dept_filter = set(selected_departments) if selected_departments is not None else None
     filtered_expenses = [
         e for e in expenses if dept_filter is None or str(e.get("department", "")) in dept_filter
@@ -200,7 +200,7 @@ def calculate_risk_exposure(
         else Decimal("0.0")
     )
 
-    # Top 3 高危待查优先队列：高危优先，其次按涉险金额降序
+    # Top 3 重点关注审计疑点队列：高风险优先，其次按涉险金额降序
     priority_items: list[dict[str, Any]] = []
     for alert in relevant_alerts:
         rule_name = str(alert.get("rule_name", ""))
@@ -260,7 +260,7 @@ def is_low_amount_denoised_candidate(
     materiality_threshold: Decimal,
     enable_timing_rules: bool,
 ) -> bool:
-    """判断未命中告警的流水是否属于低于重要性门槛而被降噪的周末小额记录（纯通用口径）。"""
+    """判断未命中告警的流水是否属于低于重要性水平而不作为重点疑点的周末小额记录（纯通用规则）。"""
     if materiality_threshold <= 0:
         return False
     amt = Decimal(str(expense.get("amount", "0.00")))
@@ -286,9 +286,9 @@ _VOUCHER_RULE_WEIGHTS: dict[str, int] = {
 }
 
 _RISK_LEVEL_LABEL_MAP: dict[str, str] = {
-    "CRITICAL": "极危",
-    "HIGH": "高危",
-    "MEDIUM": "中危",
+    "CRITICAL": "重大风险",
+    "HIGH": "高风险",
+    "MEDIUM": "中风险",
 }
 
 
@@ -382,7 +382,7 @@ def build_voucher_investigation_queue(
         else:
             agg_review = "FALSE_POSITIVE"
 
-        # 兜底部门 / 日期 / 行号
+        # 备选部门 / 日期 / 行号
         first_details = v_alerts[0].get("details") or {}
         dept_val = str(
             exp.get("department")
@@ -401,7 +401,7 @@ def build_voucher_investigation_queue(
                 "voucher_id": vid,
                 "risk_score": final_score,
                 "risk_level": risk_level,
-                "risk_level_label": _RISK_LEVEL_LABEL_MAP.get(risk_level, "中危"),
+                "risk_level_label": _RISK_LEVEL_LABEL_MAP.get(risk_level, "中风险"),
                 "amount": amt,
                 "department": dept_val,
                 "category": str(exp.get("category") or first_details.get("category") or "—"),

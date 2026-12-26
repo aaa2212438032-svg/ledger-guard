@@ -40,6 +40,8 @@ _AMOUNT_KEYS = frozenset(
         "risk_amount",
         "unmatched_book_amount",
         "mismatch_diff_amount",
+        "total_finding_amount",
+        "compliant_amount",
     }
 )
 
@@ -241,3 +243,18 @@ def verify_report_facts(report_markdown: str, whitelist: dict[str, Any]) -> dict
         "checked_amounts_count": len(claimed_amounts),
         "issues": issues,
     }
+
+
+def verify_structured_findings(
+    structured_report: dict[str, Any],
+    whitelist: dict[str, Any],
+) -> dict[str, Any]:
+    """核验结构化四大报告中所有文本槽位（管理层摘要与各 Finding 4C 字段）的事实准确性。"""
+    text_parts: list[str] = [str(structured_report.get("management_summary") or "")]
+    for f in structured_report.get("findings") or []:
+        for key in ("title", "criteria", "cause", "effect", "recommendation"):
+            val = f.get(key)
+            if val:
+                text_parts.append(str(val))
+    combined = "\n".join(text_parts)
+    return verify_report_facts(combined, whitelist)

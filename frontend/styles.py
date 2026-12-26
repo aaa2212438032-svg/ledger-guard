@@ -4,10 +4,10 @@
 - 呼吸感优先：大留白、每行最多 2 栏图表、标题与副标题极简克制。
 - 严格统一语义配色：
   - 正常 / 合规 / 主交互：钴蓝 `#1A56FF`、深石板灰 `#0F172A`
-  - 高危风险：警示玫红 `#E11D48`（浅红底 `#FFF1F2`）
-  - 中危风险：琥珀黄 `#D97706`（浅黄底 `#FFFBEB`）
-  - 合规正常 / 在线：翡翠绿 `#059669`（浅绿底 `#ECFDF5`）
-  - 已降噪过滤：中性浅灰 `#64748B`（浅灰底 `#F1F5F9`）
+  - 高风险：警示玫红 `#E11D48`（浅红底 `#FFF1F2`）
+  - 中风险：琥珀黄 `#D97706`（浅黄底 `#FFFBEB`）
+  - 未见异常 / 在线：翡翠绿 `#059669`（浅绿底 `#ECFDF5`）
+  - 低于重要性水平：中性浅灰 `#64748B`（浅灰底 `#F1F5F9`）
 """
 
 from __future__ import annotations
@@ -16,11 +16,11 @@ import html
 
 RULE_META_MAP: dict[str, tuple[str, str]] = {
     "duplicate_claims": ("重复报销", "high"),
-    "amount_outliers": ("大额异常尖峰", "high"),
-    "keyword_red_flags": ("摘要敏感词", "high"),
-    "split_approvals": ("同日拆单", "medium"),
+    "amount_outliers": ("大额异常波动", "high"),
+    "keyword_red_flags": ("摘要异常关键词", "high"),
+    "split_approvals": ("同日拆分规避审批", "medium"),
     "split_approvals_window": ("跨日拆单", "medium"),
-    "timing_anomalies": ("周末/期末突击", "medium"),
+    "timing_anomalies": ("非工作日及截止期异常", "medium"),
 }
 
 SEVERITY_COLOR_MAP: dict[str, str] = {
@@ -31,16 +31,16 @@ SEVERITY_COLOR_MAP: dict[str, str] = {
 }
 
 SEVERITY_LABEL_MAP: dict[str, str] = {
-    "high": "高危",
-    "medium": "中危",
-    "clean": "正常",
-    "denoised": "已降噪",
+    "high": "高风险",
+    "medium": "中风险",
+    "clean": "未见异常",
+    "denoised": "低于重要性水平",
 }
 
 
 def get_rule_meta(rule_name: str) -> tuple[str, str]:
-    """返回 (中文规则名, 风险等级)；未知规则默认中危。"""
-    return RULE_META_MAP.get(rule_name, (rule_name or "未知规则", "medium"))
+    """返回 (中文规则名, 风险等级)；未知规则默认中风险。"""
+    return RULE_META_MAP.get(rule_name, (rule_name or "未分类事项", "medium"))
 
 
 def get_severity_color(severity: str) -> str:
@@ -48,7 +48,7 @@ def get_severity_color(severity: str) -> str:
 
 
 def get_severity_label(severity: str) -> str:
-    return SEVERITY_LABEL_MAP.get(severity, "中危")
+    return SEVERITY_LABEL_MAP.get(severity, "中风险")
 
 
 def get_custom_css() -> str:
@@ -135,34 +135,33 @@ def get_custom_css() -> str:
         margin-top: 0.25rem;
     }
 
-    /* 板块标题（清爽单行） */
+    /* 板块标题（允许窄屏自然换行，避免碰撞） */
     .lg-widget-head {
         display: flex;
         justify-content: space-between;
-        align-items: center;
-        gap: 0.5rem;
+        align-items: baseline;
+        flex-wrap: wrap;
+        gap: 0.45rem;
         margin-bottom: 0.65rem;
     }
     .lg-widget-title {
         font-size: 1rem;
         font-weight: 700;
         color: #0F172A;
-        white-space: nowrap;
     }
     .lg-widget-sub {
-        font-size: 0.78rem;
-        color: #64748B;
-        white-space: nowrap;
+        font-size: 0.82rem;
+        color: #475569;
     }
 
-    /* 无框极简指标项（去掉 AI 感圆角卡片与小彩点，纯排版 + 细竖线分隔） */
+    /* 无框极简指标项（纯排版「指标名 + 核心数字」两层结构，无重叠） */
     .lg-kpi-card {
         background: transparent;
         border: none;
         border-right: 1px solid #ECEEF2;
         border-radius: 0;
-        padding: 0.25rem 1.25rem 0.25rem 0.15rem;
-        min-height: 74px;
+        padding: 0.25rem 0.9rem 0.25rem 0.1rem;
+        min-height: 64px;
         display: flex;
         flex-direction: column;
         justify-content: center;
@@ -170,29 +169,28 @@ def get_custom_css() -> str:
     .lg-kpi-head {
         display: flex;
         align-items: center;
-        margin-bottom: 0.3rem;
+        margin-bottom: 0.28rem;
     }
     .lg-kpi-title {
-        font-size: 0.92rem;
+        font-size: 0.86rem;
         font-weight: 600;
         color: #334155;
-        white-space: nowrap;
+        line-height: 1.3;
     }
     .lg-kpi-value {
-        font-size: 1.85rem;
+        font-size: clamp(1.18rem, 1.5vw, 1.65rem);
         font-weight: 800;
         color: #0F172A;
-        letter-spacing: -0.03em;
+        letter-spacing: -0.025em;
         font-variant-numeric: tabular-nums;
-        line-height: 1.15;
+        line-height: 1.18;
         white-space: nowrap;
-        margin-bottom: 0.15rem;
+        margin-bottom: 0.05rem;
     }
     .lg-kpi-sub {
-        font-size: 0.76rem;
-        color: #94A3B8;
+        font-size: 0.82rem;
+        color: #475569;
         font-variant-numeric: tabular-nums;
-        white-space: nowrap;
     }
 
     /* 区块留白卡片容器 */
@@ -288,7 +286,7 @@ def get_custom_css() -> str:
         line-height: 1.45;
     }
 
-    /* 高危待查优先队列 Top 3（极简无框清单行：去圆角框、去粗左红条、去粉胶囊） */
+    /* 重点关注审计疑点 Top 3（极简无框清单行） */
     .lg-priority-card {
         background-color: transparent;
         border: none;
@@ -654,12 +652,12 @@ def render_alert_card(
     )
 
     review_style_map = {
-        "PENDING": ("待核查", "#94A3B8"),
-        "CONFIRMED": ("确认异常", "#E11D48"),
-        "FALSE_POSITIVE": ("已核实误报", "#64748B"),
+        "PENDING": ("待复核", "#64748B"),
+        "CONFIRMED": ("确认为审计发现", "#E11D48"),
+        "FALSE_POSITIVE": ("排除疑点", "#475569"),
     }
     rev_label, rev_color = review_style_map.get(
-        str(review_status or "PENDING"), ("待核查", "#94A3B8")
+        str(review_status or "PENDING"), ("待复核", "#64748B")
     )
 
     review_parts: list[str] = [
@@ -706,7 +704,7 @@ def render_priority_risk_card(
     amount_text: str,
     summary: str,
 ) -> str:
-    """渲染极简无框「高危待查优先队列 Top 3」清单行（全量 html.escape 防 XSS）。"""
+    """渲染极简无框「重点关注审计疑点 Top 3」清单行（全量 html.escape 防 XSS）。"""
     sev_key = severity if severity in ("high", "medium") else "medium"
     sev_color = get_severity_color(sev_key)
     sev_text = get_severity_label(sev_key)
@@ -757,26 +755,26 @@ def render_empty_state() -> str:
     """渲染极简白底引导页。"""
     return """
     <div class="lg-empty-hero">
-        <div class="lg-empty-kicker">LEDGERGUARD AUDIT WORKBENCH</div>
-        <div class="lg-empty-title">企业费用流水异常排查与审计工作台</div>
+        <div class="lg-empty-kicker">LEDGERGUARD · 计算机辅助审计工作台 (CAATs)</div>
+        <div class="lg-empty-title">企业费用报销与资金流水专项内部审计平台</div>
         <div class="lg-empty-desc">
-            基于确定性规则引擎、整数分持久化与按凭证去重风险敞口核算，精准识别重复报销、跨日拆单、大额异常尖峰、周末/期末突击与摘要红旗词。
+            依据《中国内部审计准则》辅助开展费用明细数据完整性校验、例外事项筛查、银企流水勾稽与专项内部审计报告编报。
         </div>
         <div class="lg-steps-grid">
             <div class="lg-step-item">
-                <div class="lg-step-num">01 / 数据接入</div>
-                <div class="lg-step-title">上传或加载演示账单</div>
-                <div class="lg-step-desc">在左侧上传企业费用流水 CSV，或点击「一键体验演示账单」。</div>
+                <div class="lg-step-num">01 / 导入被审计数据</div>
+                <div class="lg-step-title">上传或载入样本明细</div>
+                <div class="lg-step-desc">在左侧上传企业费用明细表（.csv），或点击「载入样本数据」。</div>
             </div>
             <div class="lg-step-item">
-                <div class="lg-step-num">02 / 规则与降噪</div>
-                <div class="lg-step-title">调节窗口与重要性门槛</div>
-                <div class="lg-step-desc">按内控口径调整拆单窗口与重要性金额门槛，一键过滤低额噪音。</div>
+                <div class="lg-step-num">02 / 配置审计程序与重要性</div>
+                <div class="lg-step-title">设定核查期间与重要性水平</div>
+                <div class="lg-step-desc">按审计计划设置拆分审批核查期间及实际执行的重要性水平。</div>
             </div>
             <div class="lg-step-item">
-                <div class="lg-step-num">03 / 溯源核验</div>
-                <div class="lg-step-title">逐笔核对与 AI 简报</div>
-                <div class="lg-step-desc">在风险明细与原始流水间双向核对凭证号与行号，生成可溯源简报。</div>
+                <div class="lg-step-num">03 / 疑点复核、归档底稿与出具报告</div>
+                <div class="lg-step-title">记录复核结论与归档底稿</div>
+                <div class="lg-step-desc">逐项完成审计复核记录、银企对账核验，导出工作底稿并出具报告。</div>
             </div>
         </div>
     </div>
@@ -820,7 +818,7 @@ def render_memo_header(
     human_ts: str,
     verification: dict[str, Any] | None = None,
 ) -> str:
-    """渲染正式内审报告公文页眉与紧凑护栏微徽章（全量 html.escape 防 XSS）。"""
+    """渲染正式内审报告公文页眉与紧凑核对状态微徽章（全量 html.escape 防 XSS）。"""
     year = (str(human_ts or "")[:4]) if len(str(human_ts or "")) >= 4 and str(human_ts)[:4].isdigit() else "2026"
     report_no = f"LG-IA-{year}-{int(batch_id):04d}"
 
@@ -831,11 +829,11 @@ def render_memo_header(
         a_cnt = int(verification.get("checked_amounts_count", 0))
         stats_short = f"核验 {v_cnt} 凭证 · {a_cnt} 金额"
         if v_status == "PASSED":
-            badge_html = f'<span class="lg-badge lg-badge-clean">✓ 事实核验通过 · {html.escape(stats_short)}</span>'
+            badge_html = f'<span class="lg-badge lg-badge-clean">✓ 报告数据与审计底稿交叉核对一致 · {html.escape(stats_short)}</span>'
         elif v_status == "CORRECTED":
-            badge_html = f'<span class="lg-badge lg-badge-medium">↺ 护栏已自动纠偏 · {html.escape(stats_short)}</span>'
+            badge_html = f'<span class="lg-badge lg-badge-medium">↺ 交叉复核已自动修正初稿数据偏差 · {html.escape(stats_short)}</span>'
         elif v_status == "FLAGGED":
-            badge_html = '<span class="lg-badge lg-badge-high">⚠ 需人工复核</span>'
+            badge_html = '<span class="lg-badge lg-badge-high">⚠ 存在与审计底稿不一致的表述，请复核确认</span>'
 
     safe_file = html.escape(str(source_file or "—"))
     safe_model = html.escape(str(model_name or "unknown"))
@@ -858,7 +856,7 @@ def render_memo_header(
 
 
 def render_grouped_evidence_list(evidence_refs: list[dict[str, Any]]) -> str:
-    """按规则类型分组渲染极简无框溯源证据清单（高危排前、全量 html.escape 防 XSS）。"""
+    """按规则类型分组渲染极简无框支持性审计证据清单（高风险排前、全量 html.escape 防 XSS）。"""
     if not evidence_refs:
         return ""
 
@@ -912,3 +910,84 @@ def render_grouped_evidence_list(evidence_refs: list[dict[str, Any]]) -> str:
         )
 
     return "".join(sections)
+
+
+def render_big4_executive_strip(structured_report: dict[str, Any]) -> str:
+    """渲染四大（PwC/KPMG）风格总体评级、风险积分与缺陷计数横幅（无 4 空格前导缩进，全量 html.escape）。"""
+    es = structured_report.get("executive_summary") or {}
+    rc = es.get("rating_counts") or {}
+    overall_cn = html.escape(str(es.get("overall_rating") or "满意"))
+    overall_en = html.escape(str(es.get("overall_rating_en") or "Satisfactory"))
+    score = int(es.get("total_score", 0))
+
+    if score >= 40:
+        badge_bg, badge_fg, badge_bd = "#FFF1F2", "#BE123C", "#FECDD3"
+    elif score >= 16:
+        badge_bg, badge_fg, badge_bd = "#FFF1F2", "#E11D48", "#FECDD3"
+    elif score >= 7:
+        badge_bg, badge_fg, badge_bd = "#FFFBEB", "#D97706", "#FDE68A"
+    else:
+        badge_bg, badge_fg, badge_bd = "#ECFDF5", "#059669", "#A7F3D0"
+
+    legal_amt = html.escape(str(es.get("legal_total_amount") or "0.00"))
+    risk_amt = html.escape(str(es.get("dedup_risk_amount") or "0.00"))
+    ratio = html.escape(str(es.get("risk_exposure_ratio") or "0.0%"))
+
+    return (
+        f'<div style="display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;'
+        f'background:#FAFBFD;border:1px solid #E2E8F0;border-radius:8px;padding:0.75rem 1rem;margin:0.55rem 0 0.85rem 0;">'
+        f'<div>'
+        f'<div style="font-size:0.74rem;color:#64748B;margin-bottom:0.2rem;">总体内部控制评级（PwC 风格积分）</div>'
+        f'<div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">'
+        f'<span style="background:{badge_bg};color:{badge_fg};border:1px solid {badge_bd};'
+        f'border-radius:6px;padding:0.18rem 0.6rem;font-size:0.86rem;font-weight:700;">{overall_cn}</span>'
+        f'<span style="font-size:0.78rem;color:#475569;">{overall_en} · {score} 分</span>'
+        f'</div></div>'
+        f'<div style="display:flex;gap:1.1rem;font-size:0.8rem;color:#334155;font-variant-numeric:tabular-nums;">'
+        f'<span><b>Critical</b> {int(rc.get("critical", 0))}</span>'
+        f'<span><b style="color:#E11D48;">High</b> {int(rc.get("high", 0))}</span>'
+        f'<span><b style="color:#D97706;">Medium</b> {int(rc.get("medium", 0))}</span>'
+        f'<span><b style="color:#64748B;">Low</b> {int(rc.get("low", 0))}</span>'
+        f'</div>'
+        f'<div style="text-align:right;font-size:0.82rem;color:#475569;font-variant-numeric:tabular-nums;">'
+        f'总体金额 <b>¥{legal_amt}</b><br>例外金额 <b style="color:#E11D48;">¥{risk_amt}</b>（{ratio}）'
+        f'</div></div>'
+    )
+
+
+def render_big4_finding_card(finding: dict[str, Any]) -> str:
+    """渲染单条四大标准归并控制缺陷 Finding（4C 结构，无前导 4 空格缩进，全量 html.escape）。"""
+    f_id = html.escape(str(finding.get("finding_id") or "F-01"))
+    title = html.escape(str(finding.get("title") or ""))
+    rating = html.escape(str(finding.get("rating") or "Medium"))
+    score = int(finding.get("score", 0))
+    control_area = html.escape(str(finding.get("control_area") or ""))
+    group_cnt = int(finding.get("group_count", 0))
+    voucher_cnt = int(finding.get("voucher_count", 0))
+    ratio = html.escape(str(finding.get("sample_ratio_pct") or "—"))
+    amt = html.escape(str(finding.get("total_finding_amount") or "0.00"))
+    criteria = html.escape(str(finding.get("criteria") or ""))
+    cause = html.escape(str(finding.get("cause") or ""))
+    effect = html.escape(str(finding.get("effect") or ""))
+    rec = html.escape(str(finding.get("recommendation") or ""))
+    owner = html.escape(str(finding.get("owner") or "—"))
+    due = html.escape(str(finding.get("due_date") or "—"))
+
+    r_color = "#E11D48" if rating in ("High", "Critical") else ("#D97706" if rating == "Medium" else "#64748B")
+
+    return (
+        f'<div style="border-top:1px solid #E2E8F0;padding:0.85rem 0.1rem 0.55rem 0.1rem;margin-top:0.25rem;">'
+        f'<div style="display:flex;justify-content:space-between;align-items:baseline;gap:0.6rem;flex-wrap:wrap;margin-bottom:0.3rem;">'
+        f'<div><span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-weight:750;color:#0F172A;margin-right:0.4rem;">{f_id}</span>'
+        f'<span style="font-size:0.95rem;font-weight:700;color:#0F172A;">{title}</span>'
+        f'<span style="color:{r_color};font-size:0.78rem;font-weight:700;margin-left:0.45rem;">· {rating} ({score}分)</span></div>'
+        f'<span style="font-size:0.92rem;font-weight:750;color:#0F172A;font-variant-numeric:tabular-nums;">¥{amt}</span></div>'
+        f'<div style="font-size:0.82rem;color:#475569;margin-bottom:0.45rem;">'
+        f'控制领域：{control_area} &nbsp;｜&nbsp; 涉及 {group_cnt} 组 / {voucher_cnt} 张凭证（占比 {ratio}） &nbsp;｜&nbsp; 责任岗：{owner}（{due}）</div>'
+        f'<div style="font-size:0.84rem;color:#334155;line-height:1.68;">'
+        f'<div><b>标准（Criteria）：</b>{criteria}</div>'
+        f'<div><b>成因（Cause）：</b>{cause}</div>'
+        f'<div><b>影响（Consequence）：</b>{effect}</div>'
+        f'<div><b>整改建议：</b>{rec}</div>'
+        f'</div></div>'
+    )

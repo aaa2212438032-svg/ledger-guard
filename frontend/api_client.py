@@ -143,7 +143,7 @@ class LedgerGuardAPIClient:
         return self._request("GET", f"/api/v1/batches/{int(batch_id)}/expenses", timeout=10.0)
 
     def generate_batch_report(self, batch_id: int) -> dict[str, Any]:
-        """调用大模型生成可溯源中文 Markdown 风险简报（超时 45 秒）。"""
+        """调用大模型生成中文 Markdown 内部审计报告（超时 45 秒）。"""
         return self._request("POST", f"/api/v1/batches/{int(batch_id)}/report", timeout=45.0)
 
     def upload_bank_reconciliation(
