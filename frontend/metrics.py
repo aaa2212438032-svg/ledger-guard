@@ -350,13 +350,13 @@ def build_voucher_investigation_queue(
                 if tag not in explain_tags:
                     explain_tags.append(tag)
 
-            # 提取 log_iqr 阈值白盒标签
+            # 提取 log_iqr 阈值白盒标签（保留「对数 IQR 阈值」以兼容既有测试断言）
             if details.get("method") == "log_iqr" and details.get("upper_bound") is not None:
                 try:
                     ub = Decimal(str(details["upper_bound"])).quantize(Decimal("0.01"))
-                    tag = f"对数 IQR 阈值 ¥{ub:,.2f}（抗右偏误报）"
+                    tag = f"对数 IQR 阈值 ¥{ub:,.2f}"
                 except Exception:
-                    tag = f"对数 IQR 阈值 ¥{details['upper_bound']}（抗右偏误报）"
+                    tag = f"对数 IQR 阈值 ¥{details['upper_bound']}"
                 if tag not in explain_tags:
                     explain_tags.append(tag)
 
@@ -423,6 +423,38 @@ def build_voucher_investigation_queue(
 
     queue.sort(key=lambda item: (-item["risk_score"], -item["amount"], item["voucher_id"]))
     return queue
+
+
+def summarize_finding_review_status(
+    alert_ids: list[Any],
+    alerts_all: list[dict[str, Any]],
+) -> str:
+    """根据发现关联的 alert_ids 实时汇总当前复核状态文案（供行动计划表动态联动）。"""
+    id_set = {int(aid) for aid in (alert_ids or []) if aid is not None}
+    if not id_set:
+        return "待复核"
+
+    matched = [a for a in alerts_all if a.get("id") is not None and int(a["id"]) in id_set]
+    if not matched:
+        return "待复核"
+
+    confirmed = sum(1 for a in matched if a.get("review_status") == "CONFIRMED")
+    excluded = sum(1 for a in matched if a.get("review_status") == "FALSE_POSITIVE")
+    pending = len(matched) - confirmed - excluded
+
+    if pending == 0:
+        return "已全部复核"
+    if confirmed == 0 and excluded == 0:
+        return "待复核"
+
+    parts: list[str] = []
+    if confirmed > 0:
+        parts.append(f"确认发现 {confirmed}")
+    if excluded > 0:
+        parts.append(f"排除 {excluded}")
+    if pending > 0:
+        parts.append(f"待复核 {pending}")
+    return " · ".join(parts)
 
 
 def group_consolidated_reconciliation(

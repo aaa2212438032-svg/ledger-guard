@@ -1,7 +1,7 @@
 # LedgerGuard（账本守卫）
 
 [![CI](https://github.com/aaa2212438032-svg/ledger-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/aaa2212438032-svg/ledger-guard/actions/workflows/ci.yml)
-![Release](https://img.shields.io/badge/Release-v2.0.0-1A56FF)
+![Release](https://img.shields.io/badge/Release-v3.8-1A56FF)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.168-009688?logo=fastapi&logoColor=white)
 ![Streamlit](https://img.shields.io/badge/Streamlit-1.69-FF4B4B?logo=streamlit&logoColor=white)
@@ -53,7 +53,7 @@ flowchart LR
 | **5 大反舞弊规则 + 降噪** | 重复报销、滑动窗口跨日拆单（1–30 天）、按类别 IQR 四分位距大额尖峰、周末/月末突击检测、摘要敏感红旗词 + 重要性水平门槛过滤 | 抵抗极端假账的掩蔽效应，一键过滤低额统计噪音，突出高危真舞弊 |
 | **银企 1 对 1 交叉印证** | 两轮核销（凭证号强匹配 → `(对手方, amount_cents)` 哈希分桶 + T+N 日期容差最小差匹配）+ 原生 SQL `LEFT JOIN` + 财务勾稽恒等式自检 | 识别有账无银、有银无账与金额不符，防止重复报销被单笔银行付款同时核销 |
 | **无损迁移与底稿闭环** | `PRAGMA table_info` + `ALTER TABLE` 幂等增量迁移；`PATCH` 复核留痕；`openpyxl` + `BytesIO` 零落盘生成 4 页签 `.xlsx` 审计底稿 | 兼容老版本 SQLite 数据零丢失，打通“自动排查 → 人工复核 → 底稿归档”闭环 |
-| **安全防御与零费用 CI** | 全量 `?` 参数化 SQL、`PRAGMA foreign_keys = ON`、前端全量 `html.escape()` 防 XSS、`FakeLLMClient` + `MockTransport` + 源码级零 `import src` 守卫 + GitHub Actions CI | **61 项**离线测试秒级跑绿，零外网依赖、零 Token 成本、真正前后端分离 |
+| **安全防御与零费用 CI** | 全量 `?` 参数化 SQL、`PRAGMA foreign_keys = ON`、前端全量 `html.escape()` 防 XSS、`FakeLLMClient` + `MockTransport` + 源码级零 `import src` 守卫 + GitHub Actions CI | **110 项**离线测试秒级跑绿，零外网依赖、零 Token 成本、真正前后端分离 |
 
 ---
 
@@ -98,24 +98,51 @@ Copy-Item .env.example .env
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-当前共 **61 项** 离线自动化测试，覆盖 v0.1–v2.3 全链路（清洗查重、拆单/IQR/时间/红旗词规则、SQLite 多表存储与无损迁移、银企 1 对 1 对账与 `LEFT JOIN`、REST API、大模型 Mock、Excel 底稿反序列化校验及前端客户端/XSS/架构守卫）。
+当前共 **110 项** 离线自动化测试，覆盖 v0.1–v3.8 全链路（清洗查重、中文表头 `.xlsx` 上传与标准模板、红字冲销 1 对 1 自动对冲、可调审批线、差旅周末豁免、SQLite 多表存储与历史批次列表、银企 N 对 1 核销与手续费尾差、结构化内部审计报告、确定性事实核查、Word `.docx` 与 4 页签 Excel 底稿双导出，以及前端客户端/XSS/架构守卫）。
 
 ---
 
-## API 接口总览（共 10 个）
+## 定量评测基准（`seed=42` 实测）
+
+基于 `benchmarks/reports/v34_full_summary.md` 的离线标注评测数据集：
+
+| 评测维度 | v2.0 基线 F1 | v3.x 升级后 F1 | 提升幅度 |
+| :--- | ---: | ---: | ---: |
+| **单表审计总体（凭证级）** | 72.3% | **98.3%** | **+26.0pp** |
+| **规则 1：重复报销** | 63.2% | **100.0%** | **+36.8pp** |
+| **规则 2：同日/跨日拆单** | 55.6% | **94.1%** | **+38.6pp** |
+| **规则 3：大额异常波动（`IQR → log_iqr`）** | 41.4% | **100.0%** | **+58.6pp** |
+| **银企对账差异检测（含 N 对 1 合并与手续费容差）** | 50.0% | **100.0%** | **+50.0pp** |
+| **AI 报告确定性事实核查对抗样本拦截率** | — | **10 / 10 (100.0%)** | **0 / 2 正常误杀** |
+
+---
+
+## API 接口总览（共 12 个）
 
 | 方法 | 路径 | 说明 |
 | :--- | :--- | :--- |
 | `GET` | `/health` | 健康检查，返回服务状态与版本号 |
-| `POST` | `/api/v1/audit/upload` | 上传 `.csv` 报销流水，支持跨日拆单窗口、重要性门槛、时间与红旗词开关（默认参数 100% 向后兼容） |
+| `GET` | `/api/v1/batches` | 按时间降序返回历史审计批次列表（含告警数与已复核数） |
+| `POST` | `/api/v1/audit/upload` | 上传 `.csv` / `.xlsx` 报销流水（自动识别常见中文财务表头），支持红字冲销对冲、可调审批线、差旅周末豁免与稳健统计开关 |
 | `GET` | `/api/v1/batches/{batch_id}/summary` | 通过 SQLite SQL 聚合查询指定批次各部门报销笔数与总金额 |
 | `GET` | `/api/v1/batches/{batch_id}/alerts` | 查询指定批次落库的全部审计告警（含人工复核状态、复核人与时间戳） |
-| `GET` | `/api/v1/batches/{batch_id}/expenses` | 查询指定批次全部合法入库的原始费用流水明细 |
-| `POST` | `/api/v1/batches/{batch_id}/report` | 先查库校验（不存在返回 `404`），再调用大模型生成可溯源中文风险简报 |
-| `POST` | `/api/v1/batches/{batch_id}/reconcile` | 上传外部银行对账单 `.csv`，执行两轮 1 对 1 银企核销并幂等落库 |
+| `GET` | `/api/v1/batches/{batch_id}/expenses` | 查询指定批次全部有效样本明细 |
+| `POST` | `/api/v1/batches/{batch_id}/report` | 先查库校验（不存在返回 `404`），再以受控 JSON 槽位生成结构化专项内部审计报告并执行确定性事实核查 |
+| `POST` | `/api/v1/reports/export-docx` | 无状态导出正式 Word（`.docx`）专项内部审计报告，不重复调用大模型 |
+| `POST` | `/api/v1/batches/{batch_id}/reconcile` | 上传外部银行对账单 `.csv` / `.xlsx`（自动识别中文网银表头），执行 4 轮分层核销并幂等落库 |
 | `GET` | `/api/v1/batches/{batch_id}/reconciliation` | 通过原生 SQL `LEFT JOIN` 查询指定批次的银企对账汇总与逐条明细 |
 | `PATCH` | `/api/v1/alerts/{alert_id}/review` | 更新单条告警的人工复核状态（`PENDING`/`CONFIRMED`/`FALSE_POSITIVE`）、复核人与核查说明 |
 | `GET` | `/api/v1/batches/{batch_id}/workpaper` | 内存生成并导出指定批次的 4 页签标准 Excel 审计底稿（`.xlsx`） |
+
+---
+
+## 适用边界与生产演进思路
+
+- **当前定位**：面向中小企业财务团队或专项费用核查的轻量化计算机辅助审计工作台（CAATs）。银企对账聚焦于报销专户或筛选后的付款流水；系统输出结果作为审计线索辅助人工判断，不替代原始发票真伪查验、合同审查及线下实质性访谈。
+- **后续演进方向（面向集团级多账套场景）**：
+  1. 接入多用户账号体系、RBAC 角色权限（制单/主审/复核经理）与不可篡改审计日志；
+  2. 原始明细表与复核队列升级为服务端分页与异步队列，支撑十万级以上流水；
+  3. 增加 ERP 导出模板自定义字段映射，以及更完整的关联方与供应商穿透核查规则。
 
 ---
 

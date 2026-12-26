@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -49,3 +50,37 @@ def get_demo_bank_csv_bytes() -> tuple[str, bytes]:
     if SAMPLE_BANK_CSV_PATH.exists():
         return SAMPLE_BANK_CSV_PATH.name, SAMPLE_BANK_CSV_PATH.read_bytes()
     return "demo_bank_statements.csv", _FALLBACK_DEMO_BANK_CSV.encode("utf-8-sig")
+
+
+def build_expense_template_xlsx_bytes() -> bytes:
+    """纯内存生成费用明细表标准导入模板（.xlsx），包含标准列头与 2 行示例数据。"""
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "费用明细导入模板"
+    ws.append(["voucher_id", "expense_date", "department", "category", "vendor", "amount", "note"])
+    ws.append(["V2026-0001", "2026-03-05", "销售部", "差旅住宿", "携程商旅", 1280.00, "客户拜访住宿费"])
+    ws.append(["V2026-0002", "2026-03-06", "行政部", "办公用品", "得力办公", 360.50, "打印纸及耗材采购"])
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    wb.close()
+    return buf.getvalue()
+
+
+def build_bank_template_xlsx_bytes() -> bytes:
+    """纯内存生成银行对账单标准导入模板（.xlsx），包含标准列头与 2 行示例数据。"""
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "银行对账单导入模板"
+    ws.append(["bank_tx_id", "tx_date", "counterparty", "amount", "ref_voucher_id", "memo"])
+    ws.append(["BNK-20260305-001", "2026-03-05", "携程商旅", 1280.00, "V2026-0001", "对公转账-差旅费"])
+    ws.append(["BNK-20260308-002", "2026-03-08", "得力办公", 360.50, "", "银联代付清算"])
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    wb.close()
+    return buf.getvalue()

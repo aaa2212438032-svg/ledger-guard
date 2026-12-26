@@ -449,16 +449,112 @@ def detect_amount_outliers(
     return alerts
 
 
+_TRAVEL_CATEGORY_KEYWORDS: tuple[str, ...] = ("差旅", "住宿", "交通", "机票", "酒店")
+
+
+def pair_and_net_reversals(
+    positive_records: list[dict[str, Any]],
+    reversal_records: list[dict[str, Any]],
+    enable_fuzzy_vendor: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """红字冲销凭证 1 对 1 自动配对对冲（纯函数，Decimal 精确核算）。
+
+    配对逻辑：
+        按 (department, abs(amount_cents)) 分组，在同往来单位（支持实体归一化）条件下，
+        优先配对日期不晚于冲销日且间隔最小的正数凭证；若均晚于冲销日则选同组日期最近者。
+    返回:
+        (active_positive_records, paired_reversals, unmatched_reversals)
+    """
+    if not reversal_records:
+        return list(positive_records), [], []
+
+    def _cents(rec: dict[str, Any]) -> int:
+        amt = abs(rec["amount"])
+        return int(amt.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) * Decimal("100"))
+
+    pos_used: set[int] = set()
+    paired: list[dict[str, Any]] = []
+    unmatched: list[dict[str, Any]] = []
+
+    pos_by_bucket: dict[tuple[str, int], list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+    for idx, rec in enumerate(positive_records):
+        pos_by_bucket[(rec["department"], _cents(rec))].append((idx, rec))
+
+    for rev in sorted(reversal_records, key=lambda r: (r["expense_date"], r["row_number"])):
+        bucket = pos_by_bucket.get((rev["department"], _cents(rev)), [])
+        rev_dt = _parse_iso_date(rev["expense_date"])
+        rev_vendor = rev["vendor"]
+
+        candidates: list[tuple[int, int, int, dict[str, Any]]] = []
+        for p_idx, pos in bucket:
+            if p_idx in pos_used:
+                continue
+            pos_vendor = pos["vendor"]
+            vendor_ok = (
+                are_vendors_similar(pos_vendor, rev_vendor)
+                if enable_fuzzy_vendor
+                else (pos_vendor.strip().lower() == rev_vendor.strip().lower())
+            )
+            if not vendor_ok:
+                continue
+
+            pos_dt = _parse_iso_date(pos["expense_date"])
+            if rev_dt is not None and pos_dt is not None:
+                diff = (rev_dt - pos_dt).days
+                # 优先不晚于冲销日（priority=0），其次按距离绝对值升序
+                priority = 0 if diff >= 0 else 1
+                dist = abs(diff)
+            else:
+                priority = 2
+                dist = 0
+            candidates.append((priority, dist, p_idx, pos))
+
+        if candidates:
+            candidates.sort(key=lambda t: (t[0], t[1], t[3]["row_number"]))
+            _, _, best_idx, best_pos = candidates[0]
+            pos_used.add(best_idx)
+            paired.append(
+                {
+                    "original_voucher_id": best_pos["voucher_id"],
+                    "original_row_number": int(best_pos["row_number"]),
+                    "original_date": best_pos["expense_date"],
+                    "reversal_voucher_id": rev["voucher_id"],
+                    "reversal_row_number": int(rev["row_number"]),
+                    "reversal_date": rev["expense_date"],
+                    "department": rev["department"],
+                    "vendor": rev["vendor"],
+                    "amount": abs(rev["amount"]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+                }
+            )
+        else:
+            unmatched.append(
+                {
+                    "voucher_id": rev["voucher_id"],
+                    "row_number": int(rev["row_number"]),
+                    "expense_date": rev["expense_date"],
+                    "department": rev["department"],
+                    "vendor": rev["vendor"],
+                    "amount": rev["amount"].quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+                    "note": str(rev.get("note", "")),
+                }
+            )
+
+    active_positives = [rec for idx, rec in enumerate(positive_records) if idx not in pos_used]
+    return active_positives, paired, unmatched
+
+
 def detect_timing_anomalies(
     clean_records: list[dict[str, Any]],
     period_end_days: int = 3,
     period_end_min_amount: Decimal = Decimal("2000"),
     materiality_threshold: Decimal = Decimal("0"),
+    exempt_travel_weekend: bool = False,
 ) -> list[dict[str, Any]]:
     """规则 4：时间维度异常检测（非工作日入账 + 月末突击大额报销）。
 
     判定口径（单笔金额均需 >= materiality_threshold）：
-        1. 非工作日入账：周六（5）或周日（6）；
+        1. 非工作日入账：周六（5）或周日（6）；当 exempt_travel_weekend=True 时，
+           豁免类别包含 差旅/住宿/交通/机票/酒店 的记录（不影响月末大额检测）；
         2. 期末突击大额：落在当月最后 period_end_days 天内（通过 calendar.monthrange 精确计算大小月与闰年）
            且金额 >= period_end_min_amount。
     """
@@ -474,8 +570,13 @@ def detect_timing_anomalies(
         if parsed_date is None:
             continue
 
+        category_text = str(record.get("category", ""))
+        is_travel_exempt = exempt_travel_weekend and any(
+            kw in category_text for kw in _TRAVEL_CATEGORY_KEYWORDS
+        )
+
         reasons: list[str] = []
-        is_weekend = parsed_date.weekday() >= 5
+        is_weekend = parsed_date.weekday() >= 5 and not is_travel_exempt
         if is_weekend:
             reasons.append(f"非工作日入账（{weekday_names[parsed_date.weekday()]}）")
 

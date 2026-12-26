@@ -693,3 +693,47 @@ def get_bank_reconciliation(db_path: str | Path, batch_id: int) -> dict[str, Any
         }
     finally:
         conn.close()
+
+
+def list_batches(
+    db_path: str | Path,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """按 id 降序返回近期审计批次概况（含告警数与已复核数，供前端下拉选择器使用）。"""
+    safe_limit = max(1, min(int(limit), 200))
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT
+                b.id,
+                b.source_file,
+                b.imported_at,
+                b.total_rows,
+                b.clean_rows,
+                b.dirty_rows,
+                COUNT(a.id) AS alert_count,
+                SUM(CASE WHEN a.review_status IN ('CONFIRMED', 'FALSE_POSITIVE') THEN 1 ELSE 0 END) AS reviewed_count
+            FROM import_batches b
+            LEFT JOIN audit_alerts a ON a.batch_id = b.id
+            GROUP BY b.id
+            ORDER BY b.id DESC
+            LIMIT ?;
+            """,
+            (safe_limit,),
+        ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "source_file": str(r["source_file"]),
+                "imported_at": str(r["imported_at"]),
+                "total_rows": int(r["total_rows"]),
+                "clean_rows": int(r["clean_rows"]),
+                "dirty_rows": int(r["dirty_rows"]),
+                "alert_count": int(r["alert_count"] or 0),
+                "reviewed_count": int(r["reviewed_count"] or 0),
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()

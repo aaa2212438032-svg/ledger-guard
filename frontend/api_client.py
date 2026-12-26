@@ -8,6 +8,11 @@ from typing import Any
 import httpx
 
 DEFAULT_API_URL = "http://127.0.0.1:8000"
+_XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _guess_upload_mime(filename: str) -> str:
+    return _XLSX_MIME if filename.lower().endswith(".xlsx") else "text/csv"
 
 
 class APIClientError(Exception):
@@ -97,8 +102,11 @@ class LedgerGuardAPIClient:
         duplicate_date_tolerance: int | None = None,
         outlier_method: str | None = None,
         min_group_size: int | None = None,
+        allow_reversals: bool | None = None,
+        split_threshold: str | int | float | None = None,
+        exempt_travel_weekend: bool | None = None,
     ) -> dict[str, Any]:
-        """上传报销流水 CSV 并触发清洗、审计与入库（可选透传 v2.1/v3.2 规则参数）。"""
+        """上传报销流水 CSV/Excel 并触发清洗、审计与入库（可选透传 v2.1/v3.2/v3.8 规则参数）。"""
         params: dict[str, Any] = {}
         if split_window_days is not None:
             params["split_window_days"] = int(split_window_days)
@@ -116,9 +124,15 @@ class LedgerGuardAPIClient:
             params["outlier_method"] = str(outlier_method)
         if min_group_size is not None:
             params["min_group_size"] = int(min_group_size)
+        if allow_reversals is not None:
+            params["allow_reversals"] = bool(allow_reversals)
+        if split_threshold is not None:
+            params["split_threshold"] = str(split_threshold)
+        if exempt_travel_weekend is not None:
+            params["exempt_travel_weekend"] = bool(exempt_travel_weekend)
 
         request_kwargs: dict[str, Any] = {
-            "files": {"file": (filename, file_bytes, "text/csv")},
+            "files": {"file": (filename, file_bytes, _guess_upload_mime(filename))},
         }
         if params:
             request_kwargs["params"] = params
@@ -171,7 +185,7 @@ class LedgerGuardAPIClient:
             "POST",
             f"/api/v1/batches/{int(batch_id)}/reconcile",
             timeout=30.0,
-            files={"file": (filename, file_bytes, "text/csv")},
+            files={"file": (filename, file_bytes, _guess_upload_mime(filename))},
             params=params,
         )
 
@@ -218,6 +232,37 @@ class LedgerGuardAPIClient:
         except httpx.TimeoutException as exc:
             raise APIClientError(
                 f"下载审计底稿超时（{path}，超时 {timeout:.0f}s），请稍后重试。",
+                status_code=None,
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise APIClientError(f"网络通信异常：{exc}", status_code=None) from exc
+
+        if not response.is_success:
+            detail = self._extract_error_detail(response)
+            raise APIClientError(detail, status_code=response.status_code)
+
+        return response.content
+
+    def list_batches(self, limit: int = 50) -> dict[str, Any]:
+        """查询近期历史审计批次列表（供前端下拉选择器使用）。"""
+        return self._request("GET", "/api/v1/batches", timeout=10.0, params={"limit": int(limit)})
+
+    def export_report_docx(self, report_payload: dict[str, Any]) -> bytes:
+        """无状态导出正式 Word（.docx）专项内部审计报告二进制字节流。"""
+        path = "/api/v1/reports/export-docx"
+        url = f"{self.base_url}{path}"
+        timeout = 30.0
+        try:
+            with httpx.Client(transport=self._transport, timeout=timeout) as client:
+                response = client.request("POST", url, json=report_payload)
+        except httpx.ConnectError as exc:
+            raise APIClientError(
+                f"无法连接后端服务（{self.base_url}）。请先在终端启动：uvicorn src.api:app --reload",
+                status_code=None,
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise APIClientError(
+                f"导出 Word 报告超时（{path}，超时 {timeout:.0f}s），请稍后重试。",
                 status_code=None,
             ) from exc
         except httpx.HTTPError as exc:

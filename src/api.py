@@ -13,16 +13,17 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, HTTPException, Response, UploadFile
+from fastapi import Body, Depends, FastAPI, File, HTTPException, Response, UploadFile
 
-from src.cleaner import load_and_clean_csv
+from src.cleaner import load_and_clean_csv, load_and_clean_file, split_clean_and_reversals
 from src.llm_client import (
     LLMClient,
     LLMConfigError,
     LLMServiceError,
     OpenAICompatibleLLMClient,
 )
-from src.reconciler import parse_bank_statements_csv, reconcile_ledger_and_bank
+from src.reconciler import parse_bank_statements_csv, parse_bank_statements_file, reconcile_ledger_and_bank
+from src.report_docx import build_audit_report_docx_bytes
 from src.reporter import generate_batch_report
 from src.rules import (
     detect_amount_outliers,
@@ -30,6 +31,7 @@ from src.rules import (
     detect_keyword_red_flags,
     detect_split_approvals,
     detect_timing_anomalies,
+    pair_and_net_reversals,
 )
 from src.schemas import (
     AlertItem,
@@ -37,6 +39,8 @@ from src.schemas import (
     AlertReviewResponse,
     BatchAlertsResponse,
     BatchExpensesResponse,
+    BatchListItem,
+    BatchListResponse,
     BatchReportResponse,
     BatchSummaryResponse,
     DepartmentSummaryItem,
@@ -48,7 +52,9 @@ from src.schemas import (
     ReconciliationResponse,
     ReconciliationSummary,
     ReportVerification,
+    ReversalPairItem,
     StructuredAuditReport,
+    UnmatchedReversalItem,
     UploadAuditResponse,
 )
 from src.storage import (
@@ -60,6 +66,7 @@ from src.storage import (
     get_batch_expenses,
     get_department_summary,
     init_db,
+    list_batches,
     save_audit_run,
     save_bank_reconciliation,
     update_alert_review,
@@ -199,13 +206,21 @@ async def upload_and_audit_csv(
     duplicate_date_tolerance: int = 0,
     outlier_method: str = "iqr",
     min_group_size: int = 4,
+    allow_reversals: bool = False,
+    split_threshold: Decimal = Decimal("5000"),
+    exempt_travel_weekend: bool = False,
     db_path: Path = Depends(get_db_path),
 ) -> UploadAuditResponse:
-    """上传报销流水 CSV，执行清洗、审计规则排查并原子落库（默认参数 100% 向后兼容 v0.3-v2.3）。"""
+    """上传报销流水 CSV/Excel，执行清洗、审计规则排查并原子落库（默认参数 100% 向后兼容）。"""
     if split_window_days < 1 or split_window_days > 30:
         raise HTTPException(
             status_code=400,
             detail="split_window_days 必须在 1 到 30 之间",
+        )
+    if split_threshold <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="split_threshold 必须大于 0",
         )
     if materiality_threshold < 0:
         raise HTTPException(
@@ -229,44 +244,72 @@ async def upload_and_audit_csv(
         )
 
     filename = file.filename or ""
-    if not filename.lower().endswith(".csv"):
-        raise HTTPException(status_code=400, detail="仅支持上传 .csv 格式的文件")
+    suffix = Path(filename).suffix.lower()
+    if suffix not in (".csv", ".xlsx"):
+        raise HTTPException(status_code=400, detail="仅支持上传 .csv 或 .xlsx 格式的文件")
 
     raw_bytes = await file.read()
     if not raw_bytes or not raw_bytes.strip():
-        raise HTTPException(status_code=400, detail="上传的 CSV 文件内容为空")
+        raise HTTPException(status_code=400, detail="上传的文件内容为空")
 
     tmp_path: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as tmp_file:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp_file:
             tmp_file.write(raw_bytes)
             tmp_path = Path(tmp_file.name)
 
         try:
-            clean_records, dirty_records = load_and_clean_csv(tmp_path)
+            clean_records, dirty_records = load_and_clean_file(
+                tmp_path,
+                allow_reversals=allow_reversals,
+            )
         except UnicodeDecodeError as exc:
             raise HTTPException(
                 status_code=400,
                 detail="CSV 文件编码无法识别，请保存为 UTF-8 编码后重试",
             ) from exc
+        except Exception as exc:
+            if suffix == ".xlsx":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Excel (.xlsx) 文件无法读取或已损坏，请确认格式有效后重试",
+                ) from exc
+            raise
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
 
+    # 红字冲销识别与 1 对 1 自动对冲（仅在 allow_reversals=True 时分离负数记录）
+    if allow_reversals:
+        positive_records, reversal_records = split_clean_and_reversals(clean_records)
+        active_records, paired_reversals, unmatched_reversals = pair_and_net_reversals(
+            positive_records,
+            reversal_records,
+            enable_fuzzy_vendor=enable_fuzzy_vendor,
+        )
+        # expenses 表与银企对账继续保留纯正数记录以维持试算平衡
+        stored_clean_records = positive_records
+    else:
+        active_records = clean_records
+        paired_reversals = []
+        unmatched_reversals = []
+        stored_clean_records = clean_records
+
     duplicate_alerts = detect_duplicate_claims(
-        clean_records,
+        active_records,
         enable_fuzzy_vendor=enable_fuzzy_vendor,
         date_tolerance_days=duplicate_date_tolerance,
     )
     split_alerts = detect_split_approvals(
-        clean_records,
+        active_records,
+        threshold=split_threshold,
         window_days=split_window_days,
         enable_fuzzy_vendor=enable_fuzzy_vendor,
         min_single_ratio=Decimal("0.30") if enable_fuzzy_vendor else Decimal("0"),
         exclude_exact_duplicates=enable_fuzzy_vendor,
     )
     outlier_alerts = detect_amount_outliers(
-        clean_records,
+        active_records,
         iqr_multiplier=Decimal("2.5") if outlier_method == "log_iqr" else Decimal("1.5"),
         min_group_size=min_group_size,
         materiality_threshold=materiality_threshold,
@@ -274,14 +317,15 @@ async def upload_and_audit_csv(
     )
     timing_alerts = (
         detect_timing_anomalies(
-            clean_records,
+            active_records,
             materiality_threshold=materiality_threshold,
+            exempt_travel_weekend=exempt_travel_weekend,
         )
         if enable_timing_rules
         else []
     )
     keyword_alerts = (
-        detect_keyword_red_flags(clean_records)
+        detect_keyword_red_flags(active_records)
         if enable_keyword_rules
         else []
     )
@@ -297,7 +341,7 @@ async def upload_and_audit_csv(
     batch_id = save_audit_run(
         db_path=db_path,
         source_file=filename,
-        clean_records=clean_records,
+        clean_records=stored_clean_records,
         dirty_records=dirty_records,
         alerts=storage_alerts,
     )
@@ -306,8 +350,8 @@ async def upload_and_audit_csv(
     return UploadAuditResponse(
         batch_id=batch_id,
         source_file=filename,
-        total_rows=len(clean_records) + len(dirty_records),
-        clean_rows=len(clean_records),
+        total_rows=len(stored_clean_records) + len(paired_reversals) + len(unmatched_reversals) + len(dirty_records),
+        clean_rows=len(stored_clean_records),
         dirty_rows=len(dirty_records),
         alert_count=len(saved_alerts),
         dirty_records=[
@@ -319,6 +363,32 @@ async def upload_and_audit_csv(
             for item in dirty_records
         ],
         alerts=[AlertItem(**alert) for alert in saved_alerts],
+        reversal_pairs=[
+            ReversalPairItem(
+                original_voucher_id=p["original_voucher_id"],
+                original_row_number=p["original_row_number"],
+                original_date=p["original_date"],
+                reversal_voucher_id=p["reversal_voucher_id"],
+                reversal_row_number=p["reversal_row_number"],
+                reversal_date=p["reversal_date"],
+                department=p["department"],
+                vendor=p["vendor"],
+                amount=f"{p['amount']:.2f}",
+            )
+            for p in paired_reversals
+        ],
+        unmatched_reversals=[
+            UnmatchedReversalItem(
+                voucher_id=u["voucher_id"],
+                row_number=u["row_number"],
+                expense_date=u["expense_date"],
+                department=u["department"],
+                vendor=u["vendor"],
+                amount=f"{u['amount']:.2f}",
+                note=u["note"],
+            )
+            for u in unmatched_reversals
+        ],
     )
 
 
@@ -547,8 +617,9 @@ async def reconcile_batch_with_bank(
         raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
 
     filename = file.filename or ""
-    if not filename.lower().endswith(".csv"):
-        raise HTTPException(status_code=400, detail="仅支持上传 .csv 格式的银行对账单")
+    suffix = Path(filename).suffix.lower()
+    if suffix not in (".csv", ".xlsx"):
+        raise HTTPException(status_code=400, detail="仅支持上传 .csv 或 .xlsx 格式的银行对账单")
 
     raw_bytes = await file.read()
     if not raw_bytes or not raw_bytes.strip():
@@ -556,17 +627,24 @@ async def reconcile_batch_with_bank(
 
     tmp_path: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as tmp_file:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp_file:
             tmp_file.write(raw_bytes)
             tmp_path = Path(tmp_file.name)
 
         try:
-            clean_bank_txs, dirty_bank_txs = parse_bank_statements_csv(tmp_path)
+            clean_bank_txs, dirty_bank_txs = parse_bank_statements_file(tmp_path)
         except UnicodeDecodeError as exc:
             raise HTTPException(
                 status_code=400,
                 detail="银行对账单编码无法识别，请保存为 UTF-8 编码后重试",
             ) from exc
+        except Exception as exc:
+            if suffix == ".xlsx":
+                raise HTTPException(
+                    status_code=400,
+                    detail="银行对账单 Excel (.xlsx) 文件无法读取或已损坏，请确认格式有效后重试",
+                ) from exc
+            raise
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
@@ -682,5 +760,39 @@ def download_batch_workpaper(
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={
             "Content-Disposition": f'attachment; filename="ledger_guard_batch_{batch_id}_workpaper.xlsx"'
+        },
+    )
+
+
+@app.get(
+    "/api/v1/batches",
+    response_model=BatchListResponse,
+    tags=["批次查询"],
+)
+def read_batches(
+    limit: int = 50,
+    db_path: Path = Depends(get_db_path),
+) -> BatchListResponse:
+    """按 id 降序返回近期历史审计批次列表（含告警数与已复核数）。"""
+    init_db(db_path)
+    rows = list_batches(db_path, limit=limit)
+    return BatchListResponse(batches=[BatchListItem(**r) for r in rows])
+
+
+@app.post(
+    "/api/v1/reports/export-docx",
+    tags=["审计报告"],
+)
+def export_report_docx(
+    report_payload: dict[str, Any] = Body(...),
+) -> Response:
+    """无状态导出正式 Word（.docx）专项内部审计报告，不重复调用大模型。"""
+    docx_bytes = build_audit_report_docx_bytes(report_payload)
+    batch_id = int(report_payload.get("batch_id") or 0)
+    return Response(
+        content=docx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={
+            "Content-Disposition": f'attachment; filename="ledger_guard_report_batch_{batch_id}.docx"'
         },
     )

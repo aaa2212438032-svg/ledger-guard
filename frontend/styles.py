@@ -836,7 +836,7 @@ def render_memo_header(
             badge_html = '<span class="lg-badge lg-badge-high">⚠ 存在与审计底稿不一致的表述，请复核确认</span>'
 
     safe_file = html.escape(str(source_file or "—"))
-    safe_model = html.escape(str(model_name or "unknown"))
+    _ = model_name  # 保留参数签名向后兼容，抬头不暴露底层模型代号
     safe_ts = html.escape(str(human_ts or "—"))
 
     return (
@@ -848,8 +848,7 @@ def render_memo_header(
         f'<div class="lg-memo-meta">'
         f'报告编号 <b>{html.escape(report_no)}</b> &nbsp;｜&nbsp; '
         f"审计对象 {safe_file} &nbsp;｜&nbsp; "
-        f"出具时间 {safe_ts} &nbsp;｜&nbsp; "
-        f"引擎 {safe_model}"
+        f"出具时间 {safe_ts}"
         f"</div>"
         f"</div>"
     )
@@ -937,7 +936,7 @@ def render_big4_executive_strip(structured_report: dict[str, Any]) -> str:
         f'<div style="display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;'
         f'background:#FAFBFD;border:1px solid #E2E8F0;border-radius:8px;padding:0.75rem 1rem;margin:0.55rem 0 0.85rem 0;">'
         f'<div>'
-        f'<div style="font-size:0.74rem;color:#64748B;margin-bottom:0.2rem;">总体内部控制评级（PwC 风格积分）</div>'
+        f'<div style="font-size:0.74rem;color:#64748B;margin-bottom:0.2rem;">总体内部控制评级（综合风险积分）</div>'
         f'<div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">'
         f'<span style="background:{badge_bg};color:{badge_fg};border:1px solid {badge_bd};'
         f'border-radius:6px;padding:0.18rem 0.6rem;font-size:0.86rem;font-weight:700;">{overall_cn}</span>'

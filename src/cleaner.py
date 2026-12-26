@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import csv
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -23,12 +24,60 @@ REQUIRED_TEXT_FIELDS = (
 )
 
 
-def clean_rows(raw_rows: list[tuple[int, dict[str, Any]]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+# 常见中文财务/报销表头别名映射（不破坏原英文标准表头）
+_EXPENSE_HEADER_ALIASES: dict[str, str] = {
+    "凭证号": "voucher_id",
+    "凭证字号": "voucher_id",
+    "单据编号": "voucher_id",
+    "报销单号": "voucher_id",
+    "日期": "expense_date",
+    "记账日期": "expense_date",
+    "报销日期": "expense_date",
+    "发生日期": "expense_date",
+    "业务日期": "expense_date",
+    "部门": "department",
+    "费用部门": "department",
+    "所属部门": "department",
+    "成本中心": "department",
+    "费用类别": "category",
+    "科目": "category",
+    "科目名称": "category",
+    "费用类型": "category",
+    "项目类别": "category",
+    "往来单位": "vendor",
+    "供应商": "vendor",
+    "收款方": "vendor",
+    "客商名称": "vendor",
+    "对方单位": "vendor",
+    "金额": "amount",
+    "报销金额": "amount",
+    "借方金额": "amount",
+    "本币金额": "amount",
+    "发生额": "amount",
+    "摘要": "note",
+    "备注": "note",
+    "事由": "note",
+    "费用说明": "note",
+    "说明": "note",
+}
+
+
+def _normalize_expense_header(raw_header: Any) -> str:
+    text = "" if raw_header is None else str(raw_header).strip()
+    return _EXPENSE_HEADER_ALIASES.get(text, text)
+
+
+def clean_rows(
+    raw_rows: list[tuple[int, dict[str, Any]]],
+    allow_reversals: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """对内存中的原始行列表进行清洗与体检。
 
     参数:
         raw_rows: 元素为 (原始行号 row_number, 行字典 row_dict) 的列表。
-                  读取 CSV 时表头是第 1 行，数据行从第 2 行开始编号。
+                  读取 CSV/Excel 时表头是第 1 行，数据行从第 2 行开始编号。
+        allow_reversals: 是否允许合法红字冲销凭证（必填字段完整且 amount < 0）。
+                         默认 False，100% 兼容旧行为。
 
     返回:
         (clean_records, dirty_records)
@@ -39,9 +88,9 @@ def clean_rows(raw_rows: list[tuple[int, dict[str, Any]]]) -> tuple[list[dict[st
     dirty_records: list[dict[str, Any]] = []
 
     for row_number, raw_row in raw_rows:
-        # 1. 统一清洗文本字段：去掉首尾多余空格；缺失值统一转成空字符串
+        # 1. 统一清洗表头别名与文本字段：去掉首尾多余空格；缺失值统一转成空字符串
         cleaned = {
-            key: ("" if value is None else str(value).strip())
+            _normalize_expense_header(key): ("" if value is None else str(value).strip())
             for key, value in raw_row.items()
             if key is not None
         }
@@ -56,6 +105,7 @@ def clean_rows(raw_rows: list[tuple[int, dict[str, Any]]]) -> tuple[list[dict[st
         # 3. 校验金额字段（使用 Decimal 避免浮点误差，如 0.1 + 0.2 != 0.3）
         raw_amount = cleaned.get("amount", "")
         amount_decimal: Decimal | None = None
+        is_reversal = False
         if not raw_amount:
             reasons.append("金额缺失")
         else:
@@ -66,8 +116,13 @@ def clean_rows(raw_rows: list[tuple[int, dict[str, Any]]]) -> tuple[list[dict[st
             else:
                 if not amount_decimal.is_finite():
                     reasons.append(f"金额非有效数字: {raw_amount}")
-                elif amount_decimal <= 0:
+                elif amount_decimal == 0:
                     reasons.append(f"金额小于等于0: {amount_decimal}")
+                elif amount_decimal < 0:
+                    if allow_reversals:
+                        is_reversal = True
+                    else:
+                        reasons.append(f"金额小于等于0: {amount_decimal}")
 
         # 4. 分流：有任何错误原因则隔离进 dirty_records，否则放入 clean_records
         if reasons:
@@ -82,13 +137,56 @@ def clean_rows(raw_rows: list[tuple[int, dict[str, Any]]]) -> tuple[list[dict[st
         else:
             cleaned["amount"] = amount_decimal
             cleaned["row_number"] = row_number
+            if is_reversal:
+                cleaned["is_reversal"] = True
             clean_records.append(cleaned)
 
     return clean_records, dirty_records
 
 
-def load_and_clean_csv(csv_path: str | Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """从 CSV 文件读取报销流水并完成清洗体检。"""
+def split_clean_and_reversals(
+    records: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """将清洗后的合法记录拆分为正常正数记录与红字冲销负数记录。"""
+    positives: list[dict[str, Any]] = []
+    reversals: list[dict[str, Any]] = []
+    for rec in records:
+        amt = rec.get("amount")
+        if isinstance(amt, Decimal) and amt < 0:
+            reversals.append(rec)
+        else:
+            positives.append(rec)
+    return positives, reversals
+
+
+def _format_excel_cell(value: Any) -> str:
+    """容错转换 Excel 单元格值为字符串，避免日期带时间、凭证号带 .0 或数字变科学计数法。"""
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return str(value)
+        if value.is_integer():
+            return str(int(value))
+        return format(Decimal(str(value)), "f")
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    return str(value).strip()
+
+
+def load_and_clean_csv(
+    csv_path: str | Path,
+    allow_reversals: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """从 CSV 文件读取报销流水并完成清洗体检（支持中文表头别名与可选红字冲销识别）。"""
     path = Path(csv_path)
     raw_rows: list[tuple[int, dict[str, Any]]] = []
 
@@ -99,4 +197,53 @@ def load_and_clean_csv(csv_path: str | Path) -> tuple[list[dict[str, Any]], list
         for row_number, row in enumerate(reader, start=2):
             raw_rows.append((row_number, row))
 
-    return clean_rows(raw_rows)
+    return clean_rows(raw_rows, allow_reversals=allow_reversals)
+
+
+def load_and_clean_excel(
+    xlsx_path: str | Path,
+    allow_reversals: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """从 Excel（.xlsx）首个工作表读取报销流水并完成清洗校验（支持中文表头别名）。"""
+    import openpyxl
+
+    path = Path(xlsx_path)
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        ws = wb.worksheets[0]
+        rows_iter = ws.iter_rows(values_only=True)
+        try:
+            header_row = next(rows_iter)
+        except StopIteration:
+            return clean_rows([], allow_reversals=allow_reversals)
+
+        headers = [_format_excel_cell(cell).strip() for cell in header_row]
+        raw_rows: list[tuple[int, dict[str, Any]]] = []
+
+        for row_number, values in enumerate(rows_iter, start=2):
+            formatted = [_format_excel_cell(v) for v in values]
+            if not any(cell.strip() for cell in formatted):
+                continue
+            row_dict = {
+                headers[idx]: (formatted[idx] if idx < len(formatted) else "")
+                for idx in range(len(headers))
+                if headers[idx]
+            }
+            raw_rows.append((row_number, row_dict))
+    finally:
+        wb.close()
+
+    return clean_rows(raw_rows, allow_reversals=allow_reversals)
+
+
+def load_and_clean_file(
+    file_path: str | Path,
+    allow_reversals: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """按文件扩展名统一分发至 CSV 或 Excel 清洗入口。"""
+    suffix = Path(file_path).suffix.lower()
+    if suffix == ".xlsx":
+        return load_and_clean_excel(file_path, allow_reversals=allow_reversals)
+    if suffix == ".csv":
+        return load_and_clean_csv(file_path, allow_reversals=allow_reversals)
+    raise ValueError(f"不支持的文件格式: {suffix or '<无后缀>'}")

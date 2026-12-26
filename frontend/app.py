@@ -25,12 +25,18 @@ from frontend.charts import (
     build_daily_trend_chart,
     build_department_bar_chart,
 )
-from frontend.demo_data import get_demo_bank_csv_bytes, get_demo_csv_bytes
+from frontend.demo_data import (
+    build_bank_template_xlsx_bytes,
+    build_expense_template_xlsx_bytes,
+    get_demo_bank_csv_bytes,
+    get_demo_csv_bytes,
+)
 from frontend.metrics import (
     build_voucher_investigation_queue,
     calculate_risk_exposure,
     group_consolidated_reconciliation,
     is_low_amount_denoised_candidate,
+    summarize_finding_review_status,
 )
 from frontend.styles import (
     get_custom_css,
@@ -86,6 +92,12 @@ def _init_session_state() -> None:
         "last_file_name": None,
         "last_file_bytes": None,
         "applied_params": None,
+        "last_reviewer": "",
+        "inv_table_version": 0,
+        "reversal_pairs": [],
+        "unmatched_reversals": [],
+        "history_batches_cache": None,
+        "report_docx_bytes": None,
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -112,8 +124,12 @@ def _apply_upload_result(
     st.session_state["departments"] = summary_res.get("departments", [])
     st.session_state["alerts"] = upload_res.get("alerts", [])
     st.session_state["dirty_records"] = upload_res.get("dirty_records", [])
+    st.session_state["reversal_pairs"] = upload_res.get("reversal_pairs", [])
+    st.session_state["unmatched_reversals"] = upload_res.get("unmatched_reversals", [])
     st.session_state["expenses"] = expenses_res.get("expenses", [])
     st.session_state["ai_report"] = None
+    st.session_state["report_docx_bytes"] = None
+    st.session_state["history_batches_cache"] = None
     st.session_state["reconciliation"] = None
     st.session_state["workpaper_bytes"] = None
     st.session_state["last_file_name"] = filename
@@ -143,8 +159,11 @@ def _apply_history_result(
     st.session_state["departments"] = departments
     st.session_state["alerts"] = alerts
     st.session_state["dirty_records"] = []
+    st.session_state["reversal_pairs"] = []
+    st.session_state["unmatched_reversals"] = []
     st.session_state["expenses"] = expenses
     st.session_state["ai_report"] = None
+    st.session_state["report_docx_bytes"] = None
     st.session_state["reconciliation"] = None
     st.session_state["workpaper_bytes"] = None
     st.session_state["last_file_name"] = None
@@ -169,6 +188,9 @@ def _run_audit_upload(
         duplicate_date_tolerance=1 if params["enable_v32_precision"] else 0,
         outlier_method="log_iqr" if params["enable_v32_precision"] else "iqr",
         min_group_size=10 if params["enable_v32_precision"] else 4,
+        allow_reversals=params["allow_reversals"],
+        split_threshold=str(params["split_threshold"]),
+        exempt_travel_weekend=params["exempt_travel_weekend"],
     )
     bid = upload_res["batch_id"]
     summary_res = client.get_batch_summary(bid)
@@ -200,44 +222,14 @@ def _format_human_ts(raw_ts: str) -> str:
     return text
 
 
-def _render_guardrail_banner(verification: dict[str, Any] | None) -> None:
-    if not isinstance(verification, dict):
-        return
-    v_status = str(verification.get("status", "PASSED"))
-    v_cnt = int(verification.get("checked_vouchers_count", 0))
-    r_cnt = int(verification.get("checked_rows_count", 0))
-    a_cnt = int(verification.get("checked_amounts_count", 0))
-    stats_txt = f"已核对 {v_cnt} 个凭证号 · {r_cnt} 个行号 · {a_cnt} 处金额"
-
-    if v_status == "PASSED":
-        st.markdown(
-            f'<div style="margin-bottom:0.75rem;padding:0.65rem 0.9rem;border-radius:8px;'
-            f'background:#ECFDF5;border:1px solid #A7F3D0;color:#059669;font-size:0.84rem;font-weight:600;">'
-            f'报告数据与审计底稿交叉核对一致 &nbsp;·&nbsp; <span style="font-weight:500;">{html.escape(stats_txt)}</span></div>',
-            unsafe_allow_html=True,
-        )
-    elif v_status == "CORRECTED":
-        st.markdown(
-            f'<div style="margin-bottom:0.55rem;padding:0.65rem 0.9rem;border-radius:8px;'
-            f'background:#FFFBEB;border:1px solid #FDE68A;color:#D97706;font-size:0.84rem;font-weight:600;">'
-            f'交叉复核已自动修正初稿数据偏差 &nbsp;·&nbsp; <span style="font-weight:500;">{html.escape(stats_txt)}</span></div>',
-            unsafe_allow_html=True,
-        )
-        init_issues = verification.get("initial_issues") or []
-        if init_issues:
-            with st.expander(f"查看初稿已修正的 {len(init_issues)} 项数据偏差详情", expanded=False):
-                for iss in init_issues:
-                    st.markdown(f"- {html.escape(str(iss))}")
-    elif v_status == "FLAGGED":
-        cur_issues = verification.get("issues") or []
-        items_html = "".join(f"<li>{html.escape(str(iss))}</li>" for iss in cur_issues)
-        st.markdown(
-            f'<div style="margin-bottom:0.75rem;padding:0.75rem 0.95rem;border-radius:8px;'
-            f'background:#FFF1F2;border:1px solid #FECDD3;color:#E11D48;font-size:0.84rem;">'
-            f'<div style="font-weight:700;margin-bottom:0.35rem;">发现未在账本中核实的表述，请人工复核</div>'
-            f'<ul style="margin:0;padding-left:1.2rem;line-height:1.55;">{items_html}</ul></div>',
-            unsafe_allow_html=True,
-        )
+@st.cache_data(ttl=15, show_spinner=False)
+def _cached_check_health(api_url: str) -> tuple[bool, str]:
+    """轻量缓存后端健康检查（15s），避免每次交互阻塞发起 /health 请求。"""
+    try:
+        health = LedgerGuardAPIClient(base_url=api_url).check_health()
+        return True, str(health.get("version", "unknown"))
+    except APIClientError:
+        return False, ""
 
 
 @st.dialog("审计程序验证基准", width="large")
@@ -295,12 +287,18 @@ def _show_benchmark_dialog() -> None:
     )
 
 
-@st.dialog("专项内部审计报告预览", width="large")
-def _show_ai_report_dialog(report: dict[str, Any], batch_id: int) -> None:
+def _render_audit_report_paper(
+    report: dict[str, Any],
+    batch_id: int,
+    alerts_all: list[dict[str, Any]],
+) -> None:
+    """共用四大标准内部审计报告纸张渲染器（同时用于 Tab 4 与顶栏预览弹窗）。"""
     model_name = str(report.get("model", "unknown"))
     gen_time = _format_human_ts(str(report.get("generated_at", "")))
     source_file = str(report.get("source_file", f"batch_{batch_id}.csv"))
     verification = report.get("verification")
+    structured = report.get("structured_report")
+
     with st.container(border=True):
         st.markdown(
             render_memo_header(
@@ -313,13 +311,58 @@ def _show_ai_report_dialog(report: dict[str, Any], batch_id: int) -> None:
             unsafe_allow_html=True,
         )
         _render_guardrail_issues_only(verification)
-        st.markdown(str(report.get("report_markdown", "")))
+        if isinstance(structured, dict) and structured.get("executive_summary"):
+            st.markdown(render_big4_executive_strip(structured), unsafe_allow_html=True)
+            st.markdown("#### 一、管理层摘要")
+            st.markdown(str(structured.get("management_summary") or ""))
+            st.markdown("#### 二、主要审计发现与 4C 分析")
+            st_findings = structured.get("findings") or []
+            finding_alert_ids_map: dict[str, list[Any]] = {}
+            if not st_findings:
+                st.success("本批次未检出规则异常。")
+            else:
+                for fd in st_findings:
+                    f_id = str(fd.get("finding_id") or "")
+                    if f_id:
+                        finding_alert_ids_map[f_id] = list(fd.get("alert_ids") or [])
+                    st.markdown(render_big4_finding_card(fd), unsafe_allow_html=True)
+            st_actions = structured.get("action_plan") or []
+            if st_actions:
+                st.markdown("#### 三、管理层整改行动计划")
+                action_df = pd.DataFrame(
+                    [
+                        {
+                            "编号": a.get("finding_id", ""),
+                            "等级": a.get("rating", ""),
+                            "控制缺陷": a.get("title", ""),
+                            "责任岗位": a.get("owner", ""),
+                            "完成时限": a.get("due_date", ""),
+                            "当前复核状态": summarize_finding_review_status(
+                                finding_alert_ids_map.get(str(a.get("finding_id") or ""), []),
+                                alerts_all,
+                            ),
+                        }
+                        for a in st_actions
+                    ]
+                )
+                st.dataframe(action_df, width="stretch", hide_index=True)
+            st.markdown("#### 四、积极观察与审计固有局限")
+            for pos in structured.get("positive_observations") or []:
+                st.markdown(f"- {pos}")
+            st.caption(f"范围与局限性：{structured.get('scope_and_limitations', '')}")
+        else:
+            st.markdown(str(report.get("report_markdown", "")))
         st.markdown(
             '<div class="lg-memo-footer">附件：右侧支持性审计证据索引 · 标准四页签 Excel 审计工作底稿</div>',
             unsafe_allow_html=True,
         )
+
+
+@st.dialog("专项内部审计报告预览", width="large")
+def _show_ai_report_dialog(report: dict[str, Any], batch_id: int) -> None:
+    _render_audit_report_paper(report, batch_id, st.session_state.get("alerts", []))
     st.download_button(
-        label="下载报告 (.md) ↑",
+        label="导出审计报告 (.md)",
         data=str(report.get("report_markdown", "")).encode("utf-8"),
         file_name=f"ledgerguard_report_batch_{batch_id}.md",
         mime="text/markdown",
@@ -434,11 +477,11 @@ def _render_investigation_workbench(
         filtered_queue.append(item)
 
     if not filtered_queue:
-        st.success("当前筛选条件下没有涉险凭证。")
+        st.success("当前筛选条件下没有待复核疑点凭证。")
     else:
         left_col, right_col = st.columns([1.05, 1.35], gap="large")
         with left_col:
-            st.caption(f"涉险凭证队列：{len(filtered_queue)} 张（按 0–100 综合风险分降序）")
+            st.caption(f"待复核疑点队列：{len(filtered_queue)} 张")
             q_rows = [
                 {
                     "风险分": item["risk_score"],
@@ -450,6 +493,7 @@ def _render_investigation_workbench(
                 }
                 for item in filtered_queue
             ]
+            tbl_version = int(st.session_state.get("inv_table_version", 0))
             event = st.dataframe(
                 pd.DataFrame(q_rows),
                 width="stretch",
@@ -457,14 +501,22 @@ def _render_investigation_workbench(
                 height=540,
                 on_select="rerun",
                 selection_mode="single-row",
-                key="inv_queue_table",
+                key=f"inv_queue_table_{tbl_version}",
                 column_config={
                     "风险分": st.column_config.NumberColumn("风险分", format="%d 分", width="small"),
                     "规则数": st.column_config.NumberColumn("规则数", format="%d", width="small"),
                 },
             )
             sel_rows = event.selection.rows if event and getattr(event, "selection", None) else []
-            selected_idx = sel_rows[0] if (sel_rows and sel_rows[0] < len(filtered_queue)) else 0
+            if sel_rows and sel_rows[0] < len(filtered_queue):
+                selected_idx = sel_rows[0]
+            else:
+                # 默认优先定位到下一条「待复核」凭证
+                pending_idx = next(
+                    (idx for idx, it in enumerate(filtered_queue) if it["review_status"] == "PENDING"),
+                    0,
+                )
+                selected_idx = pending_idx
             current = filtered_queue[selected_idx]
 
         with right_col:
@@ -492,8 +544,8 @@ def _render_investigation_workbench(
 
                 st.divider()
 
-                # 2. 白盒算法证据区
-                st.markdown("**白盒算法证据**")
+                # 2. 审计程序核查依据区
+                st.markdown("**审计程序核查依据**")
                 if current["explain_tags"]:
                     pills_html = "".join(
                         f'<span class="lg-explain-pill">{html.escape(tag)}</span>'
@@ -519,6 +571,40 @@ def _render_investigation_workbench(
 
                 with st.expander("查看程序测试底稿数据", expanded=False):
                     st.json([a.get("details", {}) for a in current["alerts"]])
+
+                # 原地查看该往来单位本批次全部明细
+                match_vendors: set[str] = set()
+                cur_vendor_norm = str(current.get("vendor") or "").strip().lower()
+                if cur_vendor_norm and cur_vendor_norm != "—":
+                    match_vendors.add(cur_vendor_norm)
+                for _al in current["alerts"]:
+                    _det = _al.get("details") or {}
+                    _v_inv = _det.get("vendors_involved") or (_det.get("group") or {}).get("vendors_involved")
+                    if isinstance(_v_inv, list):
+                        for _vn in _v_inv:
+                            _s = str(_vn or "").strip().lower()
+                            if _s:
+                                match_vendors.add(_s)
+
+                same_vendor_rows = [
+                    {
+                        "标记": "当前凭证" if str(e.get("voucher_id") or "") == current["voucher_id"] else "",
+                        "日期": e.get("expense_date", ""),
+                        "凭证号": e.get("voucher_id", ""),
+                        "部门": e.get("department", ""),
+                        "类别": e.get("category", ""),
+                        "往来单位": e.get("vendor", ""),
+                        "金额（元）": f"¥{Decimal(str(e.get('amount', '0.00'))):,.2f}",
+                        "备注": e.get("note", ""),
+                    }
+                    for e in expenses_now
+                    if match_vendors and str(e.get("vendor") or "").strip().lower() in match_vendors
+                ]
+                with st.expander(f"查看该往来单位本批次全部明细（{len(same_vendor_rows)} 笔）", expanded=False):
+                    if same_vendor_rows:
+                        st.dataframe(pd.DataFrame(same_vendor_rows), width="stretch", hide_index=True)
+                    else:
+                        st.caption("未在本批次明细中匹配到该往来单位的其他记录。")
 
                 # 3. 银企对账联动状态卡
                 st.markdown("<div style='height:0.35rem;'></div>", unsafe_allow_html=True)
@@ -573,6 +659,25 @@ def _render_investigation_workbench(
                 st_choices = ["确认为审计发现", "排除疑点（合理事项）", "待复核"]
                 default_idx = st_choices.index(REVIEW_STATUS_LABELS.get(cur_st, "待复核"))
 
+                # 快捷短语填入（点击直接写入下方核查依据与说明输入框）
+                comment_key = f"inv_comment_{vid_key}_{target_alert.get('id')}"
+                if comment_key not in st.session_state:
+                    st.session_state[comment_key] = str(target_alert.get("review_comment") or "")
+                quick_phrases = [
+                    "已核对原始发票及审批单，属合理支出",
+                    "疑似重复列支，待财务核查付款状态",
+                    "缺少合同或验收附件，退回补充资料",
+                ]
+                qp_cols = st.columns(3, gap="small")
+                for idx_p, phrase in enumerate(quick_phrases):
+                    with qp_cols[idx_p]:
+                        short_lbl = ["核对无误", "疑似重复", "附件缺失"][idx_p]
+                        if st.button(short_lbl, key=f"qp_{vid_key}_{target_alert.get('id')}_{idx_p}", help=phrase, width="stretch"):
+                            st.session_state[comment_key] = phrase
+
+                saved_reviewer_val = str(target_alert.get("reviewer") or "").strip()
+                default_reviewer = saved_reviewer_val or str(st.session_state.get("last_reviewer") or "")
+
                 with st.form(key=f"inv_review_form_{vid_key}_{target_alert.get('id')}"):
                     fc1, fc2 = st.columns([1, 1])
                     with fc1:
@@ -580,12 +685,12 @@ def _render_investigation_workbench(
                     with fc2:
                         new_reviewer = st.text_input(
                             "复核人",
-                            value=str(target_alert.get("reviewer") or ""),
+                            value=default_reviewer,
                             placeholder="例如：王审计",
                         )
                     new_comment = st.text_input(
                         "核查依据与说明",
-                        value=str(target_alert.get("review_comment") or ""),
+                        key=comment_key,
                         placeholder="例如：已核对原始发票与审批记录",
                     )
                     saved_btn = st.form_submit_button(
@@ -596,6 +701,7 @@ def _render_investigation_workbench(
                     if saved_btn:
                         targets = v_alerts if apply_all else [target_alert]
                         new_code = LABEL_TO_REVIEW_STATUS[new_lbl]
+                        reviewer_clean = new_reviewer.strip()
                         updated_map: dict[int, dict[str, Any]] = {}
                         try:
                             for t_al in targets:
@@ -603,15 +709,35 @@ def _render_investigation_workbench(
                                 updated_map[t_id] = client.update_alert_review(
                                     alert_id=t_id,
                                     review_status=new_code,
-                                    reviewer=new_reviewer.strip(),
+                                    reviewer=reviewer_clean,
                                     review_comment=new_comment.strip(),
                                 )
                             st.session_state["alerts"] = [
                                 updated_map.get(int(a.get("id", -1)), a)
                                 for a in st.session_state["alerts"]
                             ]
+                            if reviewer_clean:
+                                st.session_state["last_reviewer"] = reviewer_clean
                             st.session_state["workpaper_bytes"] = None
-                            st.toast("复核结果已保存")
+                            st.session_state["inv_table_version"] = int(st.session_state.get("inv_table_version", 0)) + 1
+
+                            updated_ids = set(updated_map.keys())
+                            has_other_pending = any(
+                                a.get("review_status") == "PENDING"
+                                and int(a.get("id", -1)) not in updated_ids
+                                and any(
+                                    str(v) in {it["voucher_id"] for it in filtered_queue}
+                                    for v in (
+                                        ((a.get("details") or {}).get("voucher_ids") or [])
+                                        + ([(a.get("details") or {}).get("voucher_id")] if (a.get("details") or {}).get("voucher_id") else [])
+                                    )
+                                )
+                                for a in st.session_state["alerts"]
+                            )
+                            if has_other_pending:
+                                st.toast("复核记录已保存，已自动切换至下一项待复核凭证")
+                            else:
+                                st.toast("当前筛选范围内疑点已全部复核完成")
                             st.rerun(scope="fragment")
                         except APIClientError as exc:
                             st.error(exc.message)
@@ -649,6 +775,55 @@ def _render_investigation_workbench(
         )
         st.dataframe(dirty_df, width="stretch", hide_index=True)
 
+    # 红字冲销自动对冲明细（透明展示，绝不暗箱操作）
+    rev_pairs = st.session_state.get("reversal_pairs") or []
+    unmatched_revs = st.session_state.get("unmatched_reversals") or []
+    if rev_pairs or unmatched_revs:
+        with st.expander(
+            f"红字冲销凭证自动对冲明细（已配对 {len(rev_pairs)} 组 / 未配对 {len(unmatched_revs)} 笔）",
+            expanded=False,
+        ):
+            if rev_pairs:
+                st.markdown("**已 1 对 1 自动对冲（不计入重复报销/拆单等规则扫描）**")
+                st.dataframe(
+                    pd.DataFrame(
+                        [
+                            {
+                                "原凭证号": p.get("original_voucher_id", ""),
+                                "原单日期": p.get("original_date", ""),
+                                "红字凭证号": p.get("reversal_voucher_id", ""),
+                                "冲销日期": p.get("reversal_date", ""),
+                                "部门": p.get("department", ""),
+                                "往来单位": p.get("vendor", ""),
+                                "对冲金额（元）": f"¥{Decimal(str(p.get('amount', '0.00'))):,.2f}",
+                            }
+                            for p in rev_pairs
+                        ]
+                    ),
+                    width="stretch",
+                    hide_index=True,
+                )
+            if unmatched_revs:
+                st.markdown("**未找到对应原单的红字 / 退款记录**")
+                st.dataframe(
+                    pd.DataFrame(
+                        [
+                            {
+                                "原始行号": u.get("row_number", ""),
+                                "凭证号": u.get("voucher_id", ""),
+                                "日期": u.get("expense_date", ""),
+                                "部门": u.get("department", ""),
+                                "往来单位": u.get("vendor", ""),
+                                "金额（元）": f"¥{Decimal(str(u.get('amount', '0.00'))):,.2f}",
+                                "摘要": u.get("note", ""),
+                            }
+                            for u in unmatched_revs
+                        ]
+                    ),
+                    width="stretch",
+                    hide_index=True,
+                )
+
 
 _init_session_state()
 
@@ -669,37 +844,29 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
 
-    api_url_input = st.text_input(
-        "后端服务地址",
-        value=st.session_state["api_url"],
-        label_visibility="collapsed",
-        help="FastAPI 后端服务地址",
-    ).strip()
-    st.session_state["api_url"] = api_url_input or DEFAULT_API_URL
     client = LedgerGuardAPIClient(base_url=st.session_state["api_url"])
-
-    try:
-        health = client.check_health()
-        version = html.escape(str(health.get("version", "unknown")))
+    backend_online, backend_version = _cached_check_health(st.session_state["api_url"])
+    if not backend_online:
         st.markdown(
-            f'<div style="margin-bottom:0.65rem;"><span class="lg-badge lg-badge-clean">● 后端在线 · v{version}</span></div>',
-            unsafe_allow_html=True,
-        )
-        backend_online = True
-    except APIClientError:
-        st.markdown(
-            '<div style="margin-bottom:0.4rem;"><span class="lg-badge lg-badge-high">● 后端离线</span></div>',
+            '<div style="margin-bottom:0.4rem;"><span class="lg-badge lg-badge-high">● 后端服务未连接</span></div>',
             unsafe_allow_html=True,
         )
         st.caption("请先启动：`uvicorn src.api:app --reload`")
-        backend_online = False
 
     st.divider()
     st.markdown("**1. 被审计数据导入**")
     uploaded_file = st.file_uploader(
-        "上传费用明细表（.csv）",
-        type=["csv"],
+        "上传费用明细表（.csv / .xlsx）",
+        type=["csv", "xlsx"],
         label_visibility="collapsed",
+    )
+    st.download_button(
+        label="下载标准表头模板 (.xlsx)",
+        data=build_expense_template_xlsx_bytes(),
+        file_name="ledgerguard_expense_template.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        width="stretch",
+        key="dl_expense_tpl",
     )
 
     st.markdown("**2. 审计程序与重要性水平**")
@@ -719,8 +886,26 @@ with st.sidebar:
             step=100,
             help="低于实际执行的重要性水平的零星波动与非工作日小额事项不作为重点审计疑点",
         )
+        split_threshold = st.number_input(
+            "单笔审批权限线（元）",
+            min_value=500,
+            max_value=500000,
+            value=5000,
+            step=500,
+            help="同一核查期间内累计金额达到此审批线且单笔低于此线时提示疑似拆分规避审批",
+        )
         enable_timing_rules = st.checkbox("非工作日及截止期测试", value=True)
+        exempt_travel_weekend = st.checkbox(
+            "非工作日测试豁免差旅及交通类",
+            value=True,
+            help="避免销售及出差人员周末正常住宿交通产生误报，不影响月末大额测试",
+        )
         enable_keyword_rules = st.checkbox("凭证摘要异常关键词检查", value=True)
+        allow_reversals = st.checkbox(
+            "识别红字冲销凭证并自动对冲",
+            value=True,
+            help="自动配对同单位正负金额冲销单据，避免已冲回记录误报重复报销",
+        )
         enable_v32_precision = st.checkbox(
             "启用往来单位名称归并及稳健统计测试",
             value=True,
@@ -729,9 +914,12 @@ with st.sidebar:
 
     current_params = {
         "split_window_days": int(split_window_days),
+        "split_threshold": int(split_threshold),
         "materiality_threshold": int(materiality_threshold),
         "enable_timing_rules": bool(enable_timing_rules),
+        "exempt_travel_weekend": bool(exempt_travel_weekend),
         "enable_keyword_rules": bool(enable_keyword_rules),
+        "allow_reversals": bool(allow_reversals),
         "enable_v32_precision": bool(enable_v32_precision),
     }
     params_dirty = (
@@ -742,7 +930,7 @@ with st.sidebar:
 
     if st.button("执行审计程序", type="primary", width="stretch", disabled=not backend_online):
         if uploaded_file is None:
-            st.warning("请先上传费用明细表（.csv），或点击下方「载入样本数据」。")
+            st.warning("请先上传费用明细表（.csv 或 .xlsx），或点击下方「载入样本数据」。")
         else:
             try:
                 with st.spinner("正在执行数据校验、审计程序与结果归档..."):
@@ -772,16 +960,45 @@ with st.sidebar:
                 st.error(exc.message)
 
     with st.expander("调阅历史审计批次", expanded=False):
-        history_batch_id = st.number_input("审计批次号", min_value=1, step=1, value=1)
-        if st.button("调阅历史审计批次", type="secondary", width="stretch", disabled=not backend_online):
+        if st.session_state["history_batches_cache"] is None and backend_online:
             try:
-                with st.spinner(f"正在查询批次 #{int(history_batch_id)}..."):
-                    summary_res = client.get_batch_summary(int(history_batch_id))
-                    alerts_res = client.get_batch_alerts(int(history_batch_id))
-                    expenses_res = client.get_batch_expenses(int(history_batch_id))
-                    _apply_history_result(int(history_batch_id), summary_res, alerts_res, expenses_res)
+                st.session_state["history_batches_cache"] = client.list_batches(limit=50).get("batches", [])
+            except APIClientError:
+                st.session_state["history_batches_cache"] = []
+
+        if st.button("刷新批次列表", type="secondary", width="stretch", disabled=not backend_online, key="refresh_batches_btn"):
+            try:
+                st.session_state["history_batches_cache"] = client.list_batches(limit=50).get("batches", [])
             except APIClientError as exc:
                 st.error(exc.message)
+
+        batches_list = st.session_state.get("history_batches_cache") or []
+        if batches_list:
+            batch_labels = {
+                int(b["id"]): (
+                    f"#{b['id']} · {b.get('source_file', '')} · "
+                    f"{_format_human_ts(str(b.get('imported_at', '')))} · "
+                    f"已复核 {b.get('reviewed_count', 0)}/{b.get('alert_count', 0)}"
+                )
+                for b in batches_list
+            }
+            history_batch_id = st.selectbox(
+                "选择历史审计批次",
+                options=list(batch_labels.keys()),
+                format_func=lambda bid: batch_labels[bid],
+                key="history_batch_select",
+            )
+            if st.button("载入所选批次", type="secondary", width="stretch", disabled=not backend_online, key="load_selected_batch_btn"):
+                try:
+                    with st.spinner(f"正在查询批次 #{int(history_batch_id)}..."):
+                        summary_res = client.get_batch_summary(int(history_batch_id))
+                        alerts_res = client.get_batch_alerts(int(history_batch_id))
+                        expenses_res = client.get_batch_expenses(int(history_batch_id))
+                        _apply_history_result(int(history_batch_id), summary_res, alerts_res, expenses_res)
+                except APIClientError as exc:
+                    st.error(exc.message)
+        else:
+            st.caption("暂无历史审计批次，请先导入数据并执行审计程序。")
 
     all_depts = [
         str(d.get("department", ""))
@@ -798,6 +1015,24 @@ with st.sidebar:
             default=all_depts,
             label_visibility="collapsed",
         )
+
+    st.divider()
+    with st.expander("系统与连接设置", expanded=False):
+        api_url_input = st.text_input(
+            "后端服务地址",
+            value=st.session_state["api_url"],
+            help="FastAPI 后端服务地址",
+        ).strip()
+        if api_url_input and api_url_input != st.session_state["api_url"]:
+            st.session_state["api_url"] = api_url_input
+            st.cache_data.clear()
+            st.rerun()
+        if backend_online:
+            st.caption(f"服务状态：在线（v{backend_version}）")
+        else:
+            st.caption("服务状态：离线")
+        if st.button("程序验证基准", type="secondary", width="stretch", key="sidebar_benchmark_btn"):
+            _show_benchmark_dialog()
 
 # ==============================================================================
 # 主工作区
@@ -842,16 +1077,13 @@ clean_rate = (clean_rows / total_rows * 100.0) if (total_rows and total_rows > 0
 if params_dirty:
     st.warning("审计程序参数已变更，请点击右侧按钮按新参数重新执行审计。")
 
-# 主区页头：标题 + 按钮组（克制简洁，避免窄屏截断）
-head_left, head_bench, head_wp, head_right = st.columns([2.0, 0.95, 1.05, 1.15], gap="small")
+# 主区页头：标题 + 两项纯粹的审计主操作按钮
+head_left, head_wp, head_right = st.columns([2.6, 1.05, 1.15], gap="small")
 with head_left:
     st.markdown(
         f'<div class="lg-page-title" style="margin-bottom:0.35rem;font-size:1.45rem;">内部审计作业工作台（批次 #{batch_id}）</div>',
         unsafe_allow_html=True,
     )
-with head_bench:
-    if st.button("验证基准", type="secondary", width="stretch", key="top_benchmark_btn"):
-        _show_benchmark_dialog()
 with head_wp:
     with st.popover("导出工作底稿", width="stretch"):
         st.caption("按需生成包含审计结论汇总、疑点复核、银企对账差异与部门汇总表的 4 页签 Excel 审计工作底稿。")
@@ -1132,7 +1364,7 @@ with tab_raw:
                     "日期": e.get("expense_date", ""),
                     "部门": dept,
                     "费用类别": cat,
-                    "供应商": e.get("vendor", ""),
+                    "往来单位": e.get("vendor", ""),
                     "金额（元）": f"¥{e.get('amount', '0.00')}",
                     "备注": e.get("note", ""),
                     "审计状态": status_text,
@@ -1155,7 +1387,7 @@ with tab_raw:
                     width="stretch",
                 )
 
-        st.caption(f"显示 {len(raw_rows)} 笔 / 共 {len(expenses_all)} 笔合法入库流水")
+        st.caption(f"显示 {len(raw_rows)} 笔 / 共 {len(expenses_all)} 笔有效样本明细")
         if raw_rows:
             df_raw = pd.DataFrame(raw_rows)
 
@@ -1181,12 +1413,13 @@ with tab_raw:
 # Tab 4: 内部审计报告（报告纸张容器完整包裹元数据 + 交叉核对状态 + 正文）
 # ==============================================================================
 with tab_ai:
-    a1, a2 = st.columns([1.4, 3.6])
+    a1, a2, a3 = st.columns([1.4, 1.3, 1.1])
     with a1:
         if st.button("出具专项内部审计报告", type="primary", width="stretch", key="tab_gen_ai"):
             try:
                 with st.spinner("正在依据审计底稿编制专项内部审计报告..."):
                     st.session_state["ai_report"] = client.generate_batch_report(batch_id)
+                    st.session_state["report_docx_bytes"] = None
             except APIClientError as exc:
                 if exc.status_code == 503:
                     st.warning(
@@ -1201,11 +1434,40 @@ with tab_ai:
     ai_report: dict[str, Any] | None = st.session_state["ai_report"]
     with a2:
         if ai_report is not None:
+            if st.button("导出 Word 报告 (.docx)", type="secondary", width="stretch", disabled=not backend_online, key="gen_docx_btn"):
+                try:
+                    structured_cur = ai_report.get("structured_report") or {}
+                    live_summary_map = {
+                        str(fd.get("finding_id") or ""): summarize_finding_review_status(
+                            list(fd.get("alert_ids") or []),
+                            alerts_all,
+                        )
+                        for fd in (structured_cur.get("findings") or [])
+                        if fd.get("finding_id")
+                    }
+                    payload = dict(ai_report)
+                    payload["live_review_summary"] = live_summary_map
+                    with st.spinner("正在生成 Word (.docx) 审计报告..."):
+                        st.session_state["report_docx_bytes"] = client.export_report_docx(payload)
+                except APIClientError as exc:
+                    st.error(exc.message)
+            if st.session_state.get("report_docx_bytes") is not None:
+                st.download_button(
+                    label="下载 .docx 文件 ↑",
+                    data=st.session_state["report_docx_bytes"],
+                    file_name=f"ledgerguard_report_batch_{batch_id}.docx",
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    width="stretch",
+                    key="dl_docx_btn",
+                )
+    with a3:
+        if ai_report is not None:
             st.download_button(
-                label="导出审计报告 (.md)",
+                label="导出 Markdown (.md)",
                 data=str(ai_report.get("report_markdown", "")).encode("utf-8"),
                 file_name=f"ledgerguard_report_batch_{batch_id}.md",
                 mime="text/markdown",
+                width="stretch",
             )
 
     if ai_report is None:
@@ -1213,60 +1475,7 @@ with tab_ai:
     else:
         rep_left, rep_right = st.columns([1.62, 1], gap="large")
         with rep_left:
-            model_name = str(ai_report.get("model", "unknown"))
-            gen_time = _format_human_ts(str(ai_report.get("generated_at", "")))
-            source_file = str(ai_report.get("source_file", f"batch_{batch_id}.csv"))
-            verification = ai_report.get("verification")
-            structured = ai_report.get("structured_report")
-            with st.container(border=True):
-                st.markdown(
-                    render_memo_header(
-                        batch_id=batch_id,
-                        source_file=source_file,
-                        model_name=model_name,
-                        human_ts=gen_time,
-                        verification=verification,
-                    ),
-                    unsafe_allow_html=True,
-                )
-                _render_guardrail_issues_only(verification)
-                if isinstance(structured, dict) and structured.get("executive_summary"):
-                    st.markdown(render_big4_executive_strip(structured), unsafe_allow_html=True)
-                    st.markdown("#### 一、管理层摘要")
-                    st.markdown(str(structured.get("management_summary") or ""))
-                    st.markdown("#### 二、主要审计发现与 4C 分析")
-                    st_findings = structured.get("findings") or []
-                    if not st_findings:
-                        st.success("本批次未检出规则异常。")
-                    else:
-                        for fd in st_findings:
-                            st.markdown(render_big4_finding_card(fd), unsafe_allow_html=True)
-                    st_actions = structured.get("action_plan") or []
-                    if st_actions:
-                        st.markdown("#### 三、管理层整改行动计划")
-                        action_df = pd.DataFrame(
-                            [
-                                {
-                                    "编号": a.get("finding_id", ""),
-                                    "等级": a.get("rating", ""),
-                                    "控制缺陷": a.get("title", ""),
-                                    "责任岗位": a.get("owner", ""),
-                                    "完成时限": a.get("due_date", ""),
-                                }
-                                for a in st_actions
-                            ]
-                        )
-                        st.dataframe(action_df, width="stretch", hide_index=True)
-                    st.markdown("#### 四、积极观察与审计固有局限")
-                    for pos in structured.get("positive_observations") or []:
-                        st.markdown(f"- {pos}")
-                    st.caption(f"范围与局限性：{structured.get('scope_and_limitations', '')}")
-                else:
-                    st.markdown(str(ai_report.get("report_markdown", "")))
-                st.markdown(
-                    '<div class="lg-memo-footer">附件：右侧支持性审计证据索引 · 标准四页签 Excel 审计工作底稿</div>',
-                    unsafe_allow_html=True,
-                )
+            _render_audit_report_paper(ai_report, batch_id, alerts_all)
 
         with rep_right:
             st.markdown('<div class="lg-widget-title" style="margin-bottom:0.65rem;">支持性审计证据索引</div>', unsafe_allow_html=True)
@@ -1291,9 +1500,16 @@ with tab_recon:
     rc1, rc2, rc3, rc4 = st.columns([1.7, 0.95, 1.15, 1.5], gap="medium")
     with rc1:
         bank_file = st.file_uploader(
-            "上传银行对账单（.csv）",
-            type=["csv"],
+            "上传银行对账单（.csv / .xlsx）",
+            type=["csv", "xlsx"],
             key="bank_csv_uploader",
+        )
+        st.download_button(
+            label="下载标准表头模板 (.xlsx)",
+            data=build_bank_template_xlsx_bytes(),
+            file_name="ledgerguard_bank_template.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="dl_bank_tpl",
         )
     with rc2:
         tolerance_days = st.number_input(

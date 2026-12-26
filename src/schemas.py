@@ -54,8 +54,34 @@ class AlertReviewResponse(AlertItem):
     """人工复核更新后的告警响应。"""
 
 
+class ReversalPairItem(BaseModel):
+    """红字冲销 1 对 1 自动配对记录。"""
+
+    original_voucher_id: str
+    original_row_number: int
+    original_date: str
+    reversal_voucher_id: str
+    reversal_row_number: int
+    reversal_date: str
+    department: str
+    vendor: str
+    amount: str
+
+
+class UnmatchedReversalItem(BaseModel):
+    """未找到对应原单的红字冲销 / 退款记录。"""
+
+    voucher_id: str
+    row_number: int
+    expense_date: str
+    department: str
+    vendor: str
+    amount: str
+    note: str = ""
+
+
 class UploadAuditResponse(BaseModel):
-    """上传 CSV 并完成排查入库后的响应。"""
+    """上传 CSV/Excel 并完成排查入库后的响应。"""
 
     batch_id: int
     source_file: str
@@ -65,6 +91,27 @@ class UploadAuditResponse(BaseModel):
     alert_count: int
     dirty_records: list[DirtyRecordItem]
     alerts: list[AlertItem]
+    reversal_pairs: list[ReversalPairItem] = Field(default_factory=list)
+    unmatched_reversals: list[UnmatchedReversalItem] = Field(default_factory=list)
+
+
+class BatchListItem(BaseModel):
+    """历史审计批次列表项（供前端下拉选择器使用）。"""
+
+    id: int
+    source_file: str
+    imported_at: str
+    total_rows: int
+    clean_rows: int
+    dirty_rows: int
+    alert_count: int
+    reviewed_count: int
+
+
+class BatchListResponse(BaseModel):
+    """历史审计批次列表响应。"""
+
+    batches: list[BatchListItem]
 
 
 class BatchAlertsResponse(BaseModel):

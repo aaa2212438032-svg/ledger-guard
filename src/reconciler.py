@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import csv
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
@@ -47,77 +47,198 @@ def _parse_iso_date(value: str) -> date:
     return date.fromisoformat(value.strip())
 
 
+# 常见中文网银/银行流水表头别名映射（不破坏原英文标准表头）
+_BANK_HEADER_ALIASES: dict[str, str] = {
+    "银行流水号": "bank_tx_id",
+    "流水号": "bank_tx_id",
+    "交易流水号": "bank_tx_id",
+    "回单号": "bank_tx_id",
+    "交易日期": "tx_date",
+    "记账日期": "tx_date",
+    "日期": "tx_date",
+    "付款日期": "tx_date",
+    "往来单位": "counterparty",
+    "对方户名": "counterparty",
+    "收款方": "counterparty",
+    "收款人": "counterparty",
+    "对手方": "counterparty",
+    "金额": "amount",
+    "支出金额": "amount",
+    "借方发生额": "amount",
+    "交易金额": "amount",
+    "实付金额": "amount",
+    "关联凭证号": "ref_voucher_id",
+    "凭证号": "ref_voucher_id",
+    "附言凭证号": "ref_voucher_id",
+    "业务编号": "ref_voucher_id",
+    "摘要": "memo",
+    "用途": "memo",
+    "附言": "memo",
+    "备注": "memo",
+}
+
+
+def _normalize_bank_row(raw_row: dict[str, Any]) -> dict[str, Any]:
+    normalized: dict[str, Any] = {}
+    for k, v in raw_row.items():
+        if k is None:
+            continue
+        std_key = _BANK_HEADER_ALIASES.get(str(k).strip(), str(k).strip())
+        normalized[std_key] = v
+    return normalized
+
+
+def _clean_bank_raw_rows(
+    raw_rows: list[tuple[int, dict[str, Any]]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """统一校验银行流水行列表，分离合法记录与问题记录（支持中文表头别名）。"""
+    clean_bank_txs: list[dict[str, Any]] = []
+    dirty_bank_txs: list[dict[str, Any]] = []
+
+    for row_number, orig_row in raw_rows:
+        raw_row = _normalize_bank_row(orig_row)
+        bank_tx_id = str(raw_row.get("bank_tx_id") or "").strip()
+        tx_date = str(raw_row.get("tx_date") or "").strip()
+        counterparty = str(raw_row.get("counterparty") or "").strip()
+        raw_amount = str(raw_row.get("amount") or "").strip()
+        ref_voucher_id = str(raw_row.get("ref_voucher_id") or "").strip()
+        memo = str(raw_row.get("memo") or "").strip()
+
+        reasons: list[str] = []
+        if not bank_tx_id:
+            reasons.append("银行流水号为空")
+        if not counterparty:
+            reasons.append("对手方名称为空")
+
+        if not tx_date:
+            reasons.append("交易日期为空")
+        else:
+            try:
+                _parse_iso_date(tx_date)
+            except ValueError:
+                reasons.append(f"交易日期格式非法（{tx_date}）")
+
+        parsed_amount: Decimal | None = None
+        if not raw_amount:
+            reasons.append("金额缺失")
+        else:
+            try:
+                amt = Decimal(raw_amount)
+                if not amt.is_finite():
+                    reasons.append("金额非有效数字")
+                elif amt <= 0:
+                    reasons.append(f"金额小于等于 0（{raw_amount}）")
+                else:
+                    parsed_amount = amt.quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+            except InvalidOperation:
+                reasons.append(f"金额非数字（{raw_amount}）")
+
+        if reasons or parsed_amount is None:
+            dirty_bank_txs.append(
+                {
+                    "row_number": row_number,
+                    "bank_tx_id": bank_tx_id,
+                    "reasons": reasons,
+                }
+            )
+            continue
+
+        clean_bank_txs.append(
+            {
+                "row_number": row_number,
+                "bank_tx_id": bank_tx_id,
+                "tx_date": tx_date,
+                "counterparty": counterparty,
+                "amount": parsed_amount,
+                "amount_cents": _to_cents(parsed_amount),
+                "ref_voucher_id": ref_voucher_id,
+                "memo": memo,
+            }
+        )
+
+    return clean_bank_txs, dirty_bank_txs
+
+
+def _format_bank_excel_cell(value: Any) -> str:
+    """容错转换银行对账单 Excel 单元格为规范字符串。"""
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return str(value)
+        if value.is_integer():
+            return str(int(value))
+        return format(Decimal(str(value)), "f")
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    return str(value).strip()
+
+
 def parse_bank_statements_csv(
     file_path: str | Path,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """容错解析银行流水 CSV（utf-8-sig），分离合法记录与脏数据，绝不因单行异常崩溃。"""
     path = Path(file_path)
-    clean_bank_txs: list[dict[str, Any]] = []
-    dirty_bank_txs: list[dict[str, Any]] = []
-
+    raw_rows: list[tuple[int, dict[str, Any]]] = []
     with path.open("r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         for row_number, raw_row in enumerate(reader, start=2):
-            bank_tx_id = (raw_row.get("bank_tx_id") or "").strip()
-            tx_date = (raw_row.get("tx_date") or "").strip()
-            counterparty = (raw_row.get("counterparty") or "").strip()
-            raw_amount = (raw_row.get("amount") or "").strip()
-            ref_voucher_id = (raw_row.get("ref_voucher_id") or "").strip()
-            memo = (raw_row.get("memo") or "").strip()
+            raw_rows.append((row_number, raw_row))
+    return _clean_bank_raw_rows(raw_rows)
 
-            reasons: list[str] = []
-            if not bank_tx_id:
-                reasons.append("银行流水号为空")
-            if not counterparty:
-                reasons.append("对手方名称为空")
 
-            if not tx_date:
-                reasons.append("交易日期为空")
-            else:
-                try:
-                    _parse_iso_date(tx_date)
-                except ValueError:
-                    reasons.append(f"交易日期格式非法（{tx_date}）")
+def parse_bank_statements_excel(
+    file_path: str | Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """容错解析银行对账单 Excel（.xlsx）首个工作表，分离合法记录与问题记录。"""
+    import openpyxl
 
-            parsed_amount: Decimal | None = None
-            if not raw_amount:
-                reasons.append("金额缺失")
-            else:
-                try:
-                    amt = Decimal(raw_amount)
-                    if not amt.is_finite():
-                        reasons.append("金额非有效数字")
-                    elif amt <= 0:
-                        reasons.append(f"金额小于等于 0（{raw_amount}）")
-                    else:
-                        parsed_amount = amt.quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
-                except InvalidOperation:
-                    reasons.append(f"金额非数字（{raw_amount}）")
+    path = Path(file_path)
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        ws = wb.worksheets[0]
+        rows_iter = ws.iter_rows(values_only=True)
+        try:
+            header_row = next(rows_iter)
+        except StopIteration:
+            return _clean_bank_raw_rows([])
 
-            if reasons or parsed_amount is None:
-                dirty_bank_txs.append(
-                    {
-                        "row_number": row_number,
-                        "bank_tx_id": bank_tx_id,
-                        "reasons": reasons,
-                    }
-                )
+        headers = [_format_bank_excel_cell(cell).strip() for cell in header_row]
+        raw_rows: list[tuple[int, dict[str, Any]]] = []
+        for row_number, values in enumerate(rows_iter, start=2):
+            formatted = [_format_bank_excel_cell(v) for v in values]
+            if not any(cell.strip() for cell in formatted):
                 continue
+            row_dict = {
+                headers[idx]: (formatted[idx] if idx < len(formatted) else "")
+                for idx in range(len(headers))
+                if headers[idx]
+            }
+            raw_rows.append((row_number, row_dict))
+    finally:
+        wb.close()
 
-            clean_bank_txs.append(
-                {
-                    "row_number": row_number,
-                    "bank_tx_id": bank_tx_id,
-                    "tx_date": tx_date,
-                    "counterparty": counterparty,
-                    "amount": parsed_amount,
-                    "amount_cents": _to_cents(parsed_amount),
-                    "ref_voucher_id": ref_voucher_id,
-                    "memo": memo,
-                }
-            )
+    return _clean_bank_raw_rows(raw_rows)
 
-    return clean_bank_txs, dirty_bank_txs
+
+def parse_bank_statements_file(
+    file_path: str | Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """按文件扩展名统一分发至 CSV 或 Excel 银行对账单解析入口。"""
+    suffix = Path(file_path).suffix.lower()
+    if suffix == ".xlsx":
+        return parse_bank_statements_excel(file_path)
+    if suffix == ".csv":
+        return parse_bank_statements_csv(file_path)
+    raise ValueError(f"不支持的文件格式: {suffix or '<无后缀>'}")
 
 
 def _extract_cents(record: dict[str, Any]) -> int:
