@@ -1,18 +1,18 @@
-"""银企对账纯逻辑引擎（v2.2）：只使用 Python 标准库，全链路 Decimal / 整数分精确核算。
+"""银企对账纯逻辑引擎（v3.3）：只使用 Python 标准库，全链路 Decimal / 整数分精确核算。
 
-核心对账算法（严格 1 对 1 核销 + 财务勾稽恒等式校验）：
-1. 第一轮强匹配（ref_voucher_id == voucher_id）：
-   - 金额相等 -> MATCHED（凭证号精准匹配）
-   - 金额不等 -> AMOUNT_MISMATCH（凭证号匹配但金额不符，diff_cents = book - bank）
-2. 第二轮容差匹配（未匹配记录按 (对手方, amount_cents) 哈希分组）：
-   - 在 abs((bank_date - expense_date).days) <= date_tolerance_days 内选取日期差最小者进行 1 对 1 核销
-   - 归入 MATCHED（对手方+金额+日期容差匹配）
-3. 收尾差异归类：
-   - 账面剩余 -> BOOK_ONLY（有账无银）
-   - 银行剩余 -> BANK_ONLY（有银无账）
-4. 财务勾稽恒等式自检：
-   - 账面恒等式：matched_amount + mismatch_book_amount + book_only_amount == book_total
-   - 银行恒等式：matched_amount + mismatch_bank_amount + bank_only_amount == bank_total
+核心 4 轮分层核销算法（高置信度优先消耗 + 财务勾稽恒等式校验）：
+1. 第 1 轮（凭证号强匹配，ref_voucher_id == voucher_id，1 对 1）：
+   - diff_cents == 0 -> MATCHED（凭证号精准匹配）
+   - 0 < abs(diff_cents) <= fee_tolerance_cents -> MATCHED（含小额手续费尾差）
+   - abs(diff_cents) > fee_tolerance_cents -> AMOUNT_MISMATCH
+2. 第 2 轮（1 对 1 容差精确匹配）：
+   - 按 (规范对手方, amount_cents) 哈希匹配，在 date_tolerance_days 内选日期差最小者 -> MATCHED
+3. 第 3 轮（1 对 1 小额手续费尾差匹配，仅当 fee_tolerance_cents > 0 时执行）：
+   - 同规范对手方 + 日期容差内，寻 0 < abs(diff_cents) <= fee_tolerance_cents 最近配对 -> MATCHED
+4. 第 4 轮（N 对 1 合并付款受限子集和核销，仅当 enable_consolidated_matching=True 时执行）：
+   - 同规范对手方 + 日期容差内，候选上限 25 条 + 金额降序后缀和剪枝 DFS（2 <= k <= max_bundle_size）
+   - 前 N-1 条按账面额分摊银行实付，第 N 条承接剩余尾差，确保 SUM(bank_amount_cents) == B.amount_cents
+5. 收尾差异归类（BOOK_ONLY / BANK_ONLY）与双边财务勾稽恒等式自检。
 """
 
 from __future__ import annotations
@@ -24,8 +24,12 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
+from src.normalizer import normalize_vendor_name
+
 CENT_FACTOR = Decimal("100")
 CENT_QUANT = Decimal("0.01")
+_MAX_SUBSET_CANDIDATES = 25
+_MAX_DFS_NODES = 50_000
 
 
 def _to_cents(amount: Decimal | int | str) -> int:
@@ -122,24 +126,157 @@ def _extract_cents(record: dict[str, Any]) -> int:
     return _to_cents(record["amount"])
 
 
+def _canonical_party(name: str, enable_fuzzy: bool) -> str:
+    cleaned = str(name or "").strip()
+    if not enable_fuzzy:
+        return cleaned
+    return normalize_vendor_name(cleaned) or cleaned
+
+
+def _find_subset_match(
+    candidates: list[tuple[int, int]],
+    target_cents: int,
+    max_bundle_size: int,
+    tolerance_cents: int,
+) -> list[int] | None:
+    """带金额降序与后缀和剪枝的受限 DFS 子集和搜索（2 <= k <= max_bundle_size）。
+
+    参数:
+        candidates: 元素为 (exp_idx, amount_cents) 的列表，已按 amount_cents 降序排列。
+        target_cents: 银行单笔实付金额（分）。
+        max_bundle_size: 单笔银行付款最多核销的报销笔数。
+        tolerance_cents: 允许的绝对尾差上限（分），0 表示仅求精确解。
+    """
+    n = len(candidates)
+    if n < 2 or max_bundle_size < 2:
+        return None
+
+    # 预计算后缀和用于 O(1) 上界剪枝
+    suffix = [0] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        suffix[i] = suffix[i + 1] + candidates[i][1]
+
+    best_indices: list[int] | None = None
+    best_diff = tolerance_cents + 1
+    nodes_visited = 0
+    chosen: list[int] = []
+
+    def dfs(start: int, current_sum: int) -> bool:
+        nonlocal best_indices, best_diff, nodes_visited
+        nodes_visited += 1
+        if nodes_visited > _MAX_DFS_NODES:
+            return False
+
+        k = len(chosen)
+        if k >= 2:
+            diff = abs(current_sum - target_cents)
+            if diff <= tolerance_cents and diff < best_diff:
+                best_diff = diff
+                best_indices = list(chosen)
+                if diff == 0:
+                    return True  # 找到精确解立即停止
+
+        if k >= max_bundle_size or start >= n:
+            return False
+
+        # 下界已超目标 + 容差：后续全为正数，直接剪枝
+        if current_sum > target_cents + tolerance_cents:
+            return False
+
+        # 剩余全部加上仍达不到目标 - 容差：直接剪枝
+        if current_sum + suffix[start] < target_cents - tolerance_cents:
+            return False
+
+        rem_slots = max_bundle_size - k
+        # 金额降序，最多只能再加 rem_slots 个最大剩余项
+        max_possible = current_sum + sum(candidates[j][1] for j in range(start, min(n, start + rem_slots)))
+        if max_possible < target_cents - tolerance_cents:
+            return False
+
+        for i in range(start, n):
+            exp_idx, amt = candidates[i]
+            new_sum = current_sum + amt
+            if new_sum > target_cents + tolerance_cents:
+                continue
+            chosen.append(exp_idx)
+            if dfs(i + 1, new_sum):
+                chosen.pop()
+                return True
+            chosen.pop()
+            if nodes_visited > _MAX_DFS_NODES:
+                return False
+
+        return False
+
+    dfs(0, 0)
+    return best_indices
+
+
 def reconcile_ledger_and_bank(
     expenses: list[dict[str, Any]],
     bank_txs: list[dict[str, Any]],
     date_tolerance_days: int = 3,
+    fee_tolerance_cents: int = 0,
+    enable_consolidated_matching: bool = False,
+    max_bundle_size: int = 5,
+    enable_fuzzy_counterparty: bool = False,
 ) -> dict[str, Any]:
-    """执行两轮 1 对 1 银企对账，并校验双方财务勾稽恒等式。"""
+    """执行 4 轮分层银企核销，并校验账面与银行双边财务勾稽恒等式（默认参数 100% 向后兼容 v2.2）。"""
     if date_tolerance_days < 0:
         raise ValueError("date_tolerance_days 不能小于 0")
+    if fee_tolerance_cents < 0:
+        raise ValueError("fee_tolerance_cents 不能小于 0")
+    if max_bundle_size < 2:
+        raise ValueError("max_bundle_size 不能小于 2")
 
     exp_cents_list = [_extract_cents(e) for e in expenses]
     bank_cents_list = [_extract_cents(b) for b in bank_txs]
+    exp_dates = [_parse_iso_date(str(e.get("expense_date") or "")) for e in expenses]
+    bank_dates = [_parse_iso_date(str(b.get("tx_date") or "")) for b in bank_txs]
+    exp_parties = [_canonical_party(str(e.get("vendor") or ""), enable_fuzzy_counterparty) for e in expenses]
+    bank_parties = [_canonical_party(str(b.get("counterparty") or ""), enable_fuzzy_counterparty) for b in bank_txs]
 
     matched_exp_indices: set[int] = set()
     matched_bank_indices: set[int] = set()
     items: list[dict[str, Any]] = []
+    consolidated_group_count = 0
+    fee_adjusted_count = 0
+
+    def _make_pair_item(
+        status: str,
+        exp_idx: int,
+        bank_idx: int,
+        book_c: int,
+        bank_c: int,
+        note: str,
+    ) -> dict[str, Any]:
+        exp = expenses[exp_idx]
+        bank = bank_txs[bank_idx]
+        diff_c = book_c - bank_c
+        return {
+            "match_status": status,
+            "expense_id": exp.get("id"),
+            "bank_statement_id": bank.get("id"),
+            "bank_tx_index": bank_idx,
+            "voucher_id": str(exp.get("voucher_id") or ""),
+            "expense_date": str(exp.get("expense_date") or ""),
+            "department": str(exp.get("department") or ""),
+            "vendor": str(exp.get("vendor") or ""),
+            "bank_tx_id": str(bank.get("bank_tx_id") or ""),
+            "tx_date": str(bank.get("tx_date") or ""),
+            "counterparty": str(bank.get("counterparty") or ""),
+            "ref_voucher_id": str(bank.get("ref_voucher_id") or ""),
+            "book_amount_cents": book_c,
+            "book_amount": _cents_to_yuan(book_c),
+            "bank_amount_cents": bank_c,
+            "bank_amount": _cents_to_yuan(bank_c),
+            "diff_cents": diff_c,
+            "diff_amount": _cents_to_yuan(diff_c),
+            "match_note": note,
+        }
 
     # ------------------------------------------------------------------
-    # 第一轮：凭证号强匹配（ref_voucher_id == voucher_id，严格 1 对 1 核销）
+    # 第 1 轮：凭证号强匹配（ref_voucher_id == voucher_id，严格 1 对 1 核销）
     # ------------------------------------------------------------------
     voucher_to_exp_indices: dict[str, list[int]] = defaultdict(list)
     for exp_idx, exp in enumerate(expenses):
@@ -155,7 +292,6 @@ def reconcile_ledger_and_bank(
         if not candidate_list:
             continue
 
-        # 取出第一个尚未被核销的账面记录（1 对 1 消费）
         exp_idx: int | None = None
         while candidate_list:
             idx = candidate_list.pop(0)
@@ -168,7 +304,6 @@ def reconcile_ledger_and_bank(
         matched_exp_indices.add(exp_idx)
         matched_bank_indices.add(bank_idx)
 
-        exp = expenses[exp_idx]
         e_cents = exp_cents_list[exp_idx]
         b_cents = bank_cents_list[bank_idx]
         diff_cents = e_cents - b_cents
@@ -176,44 +311,25 @@ def reconcile_ledger_and_bank(
         if diff_cents == 0:
             status = "MATCHED"
             note = "凭证号精准匹配"
+        elif fee_tolerance_cents > 0 and abs(diff_cents) <= fee_tolerance_cents:
+            status = "MATCHED"
+            fee_adjusted_count += 1
+            note = f"凭证号匹配（含小额手续费尾差 {abs(_cents_to_yuan(diff_cents)):.2f} 元）"
         else:
             status = "AMOUNT_MISMATCH"
             direction = "多" if diff_cents > 0 else "少"
             note = f"凭证号匹配但金额不符（账面比银行{direction} {abs(_cents_to_yuan(diff_cents)):.2f} 元）"
 
-        items.append(
-            {
-                "match_status": status,
-                "expense_id": exp.get("id"),
-                "bank_statement_id": bank.get("id"),
-                "bank_tx_index": bank_idx,
-                "voucher_id": str(exp.get("voucher_id") or ""),
-                "expense_date": str(exp.get("expense_date") or ""),
-                "department": str(exp.get("department") or ""),
-                "vendor": str(exp.get("vendor") or ""),
-                "bank_tx_id": str(bank.get("bank_tx_id") or ""),
-                "tx_date": str(bank.get("tx_date") or ""),
-                "counterparty": str(bank.get("counterparty") or ""),
-                "ref_voucher_id": ref_vid,
-                "book_amount_cents": e_cents,
-                "book_amount": _cents_to_yuan(e_cents),
-                "bank_amount_cents": b_cents,
-                "bank_amount": _cents_to_yuan(b_cents),
-                "diff_cents": diff_cents,
-                "diff_amount": _cents_to_yuan(diff_cents),
-                "match_note": note,
-            }
-        )
+        items.append(_make_pair_item(status, exp_idx, bank_idx, e_cents, b_cents, note))
 
     # ------------------------------------------------------------------
-    # 第二轮：容差匹配（未匹配记录按 (对手方, amount_cents) 哈希分组 + 最小日期差 1 对 1 核销）
+    # 第 2 轮：1 对 1 容差精确匹配（(规范对手方, amount_cents) + 最小日期差）
     # ------------------------------------------------------------------
     bank_buckets: dict[tuple[str, int], list[int]] = defaultdict(list)
-    for bank_idx, bank in enumerate(bank_txs):
+    for bank_idx in range(len(bank_txs)):
         if bank_idx in matched_bank_indices:
             continue
-        key = (str(bank.get("counterparty") or "").strip(), bank_cents_list[bank_idx])
-        bank_buckets[key].append(bank_idx)
+        bank_buckets[(bank_parties[bank_idx], bank_cents_list[bank_idx])].append(bank_idx)
 
     unmatched_exp_indices = [i for i in range(len(expenses)) if i not in matched_exp_indices]
     unmatched_exp_indices.sort(
@@ -221,22 +337,17 @@ def reconcile_ledger_and_bank(
     )
 
     for exp_idx in unmatched_exp_indices:
-        exp = expenses[exp_idx]
         e_cents = exp_cents_list[exp_idx]
-        vendor = str(exp.get("vendor") or "").strip()
-        bucket = bank_buckets.get((vendor, e_cents))
+        bucket = bank_buckets.get((exp_parties[exp_idx], e_cents))
         if not bucket:
             continue
 
-        exp_date = _parse_iso_date(str(exp.get("expense_date") or ""))
         best_bank_idx: int | None = None
         best_day_diff: int | None = None
-
         for bank_idx in bucket:
             if bank_idx in matched_bank_indices:
                 continue
-            bank_date = _parse_iso_date(str(bank_txs[bank_idx].get("tx_date") or ""))
-            day_diff = abs((bank_date - exp_date).days)
+            day_diff = abs((bank_dates[bank_idx] - exp_dates[exp_idx]).days)
             if day_diff <= date_tolerance_days:
                 if best_day_diff is None or day_diff < best_day_diff:
                     best_day_diff = day_diff
@@ -247,35 +358,150 @@ def reconcile_ledger_and_bank(
 
         matched_exp_indices.add(exp_idx)
         matched_bank_indices.add(best_bank_idx)
-        bank = bank_txs[best_bank_idx]
-        b_cents = bank_cents_list[best_bank_idx]
-
+        note = f"对手方+金额+日期容差匹配（相差 {best_day_diff} 天）"
         items.append(
-            {
-                "match_status": "MATCHED",
-                "expense_id": exp.get("id"),
-                "bank_statement_id": bank.get("id"),
-                "bank_tx_index": best_bank_idx,
-                "voucher_id": str(exp.get("voucher_id") or ""),
-                "expense_date": str(exp.get("expense_date") or ""),
-                "department": str(exp.get("department") or ""),
-                "vendor": vendor,
-                "bank_tx_id": str(bank.get("bank_tx_id") or ""),
-                "tx_date": str(bank.get("tx_date") or ""),
-                "counterparty": str(bank.get("counterparty") or ""),
-                "ref_voucher_id": str(bank.get("ref_voucher_id") or ""),
-                "book_amount_cents": e_cents,
-                "book_amount": _cents_to_yuan(e_cents),
-                "bank_amount_cents": b_cents,
-                "bank_amount": _cents_to_yuan(b_cents),
-                "diff_cents": 0,
-                "diff_amount": _cents_to_yuan(0),
-                "match_note": f"对手方+金额+日期容差匹配（相差 {best_day_diff} 天）",
-            }
+            _make_pair_item("MATCHED", exp_idx, best_bank_idx, e_cents, bank_cents_list[best_bank_idx], note)
         )
 
     # ------------------------------------------------------------------
-    # 第三轮：收尾差异归类（BOOK_ONLY / BANK_ONLY）
+    # 第 3 轮：1 对 1 小额手续费尾差匹配（仅当 fee_tolerance_cents > 0 时执行）
+    # ------------------------------------------------------------------
+    if fee_tolerance_cents > 0:
+        bank_by_party: dict[str, list[int]] = defaultdict(list)
+        for bank_idx in range(len(bank_txs)):
+            if bank_idx not in matched_bank_indices:
+                bank_by_party[bank_parties[bank_idx]].append(bank_idx)
+
+        rem_exps_r3 = [i for i in range(len(expenses)) if i not in matched_exp_indices]
+        rem_exps_r3.sort(
+            key=lambda i: (str(expenses[i].get("expense_date") or ""), int(expenses[i].get("row_number", i)))
+        )
+
+        for exp_idx in rem_exps_r3:
+            cands = bank_by_party.get(exp_parties[exp_idx])
+            if not cands:
+                continue
+            e_cents = exp_cents_list[exp_idx]
+            best_pair: tuple[int, int, int] | None = None  # (abs_diff, day_diff, bank_idx)
+
+            for bank_idx in cands:
+                if bank_idx in matched_bank_indices:
+                    continue
+                day_diff = abs((bank_dates[bank_idx] - exp_dates[exp_idx]).days)
+                if day_diff > date_tolerance_days:
+                    continue
+                abs_diff = abs(e_cents - bank_cents_list[bank_idx])
+                if 0 < abs_diff <= fee_tolerance_cents:
+                    cand_key = (abs_diff, day_diff, bank_idx)
+                    if best_pair is None or cand_key < best_pair:
+                        best_pair = cand_key
+
+            if best_pair is None:
+                continue
+
+            abs_diff, day_diff, bank_idx = best_pair
+            matched_exp_indices.add(exp_idx)
+            matched_bank_indices.add(bank_idx)
+            fee_adjusted_count += 1
+            note = (
+                f"对手方+日期容差匹配，含小额手续费尾差 "
+                f"{_cents_to_yuan(abs_diff):.2f} 元（相差 {day_diff} 天）"
+            )
+            items.append(
+                _make_pair_item("MATCHED", exp_idx, bank_idx, e_cents, bank_cents_list[bank_idx], note)
+            )
+
+    # ------------------------------------------------------------------
+    # 第 4 轮：N 对 1 合并付款受限子集和匹配（仅当 enable_consolidated_matching=True 时执行）
+    # ------------------------------------------------------------------
+    if enable_consolidated_matching:
+        exp_by_party: dict[str, list[int]] = defaultdict(list)
+        for exp_idx in range(len(expenses)):
+            if exp_idx not in matched_exp_indices:
+                exp_by_party[exp_parties[exp_idx]].append(exp_idx)
+
+        rem_banks = [i for i in range(len(bank_txs)) if i not in matched_bank_indices]
+        rem_banks.sort(
+            key=lambda i: (str(bank_txs[i].get("tx_date") or ""), int(bank_txs[i].get("row_number", i)))
+        )
+
+        for bank_idx in rem_banks:
+            if bank_idx in matched_bank_indices:
+                continue
+            party = bank_parties[bank_idx]
+            party_exps = exp_by_party.get(party)
+            if not party_exps:
+                continue
+
+            b_cents = bank_cents_list[bank_idx]
+            b_date = bank_dates[bank_idx]
+
+            # 筛选同对手方、日期容差内、单笔金额严格小于银行总额 + 手续费容差的未匹配报销
+            raw_cands: list[tuple[int, int, int]] = []  # (day_diff, exp_idx, exp_cents)
+            for exp_idx in party_exps:
+                if exp_idx in matched_exp_indices:
+                    continue
+                day_diff = abs((b_date - exp_dates[exp_idx]).days)
+                if day_diff > date_tolerance_days:
+                    continue
+                e_cents = exp_cents_list[exp_idx]
+                if e_cents < b_cents + fee_tolerance_cents:
+                    raw_cands.append((day_diff, exp_idx, e_cents))
+
+            if len(raw_cands) < 2:
+                continue
+
+            # 组合爆炸保护：候选集超 25 条时优先保留日期最接近的 25 条
+            if len(raw_cands) > _MAX_SUBSET_CANDIDATES:
+                raw_cands.sort(key=lambda t: (t[0], -t[2], t[1]))
+                raw_cands = raw_cands[:_MAX_SUBSET_CANDIDATES]
+
+            # 按金额降序传入剪枝 DFS
+            dfs_cands = sorted(((t[1], t[2]) for t in raw_cands), key=lambda pair: (-pair[1], pair[0]))
+
+            # 优先精确子集和；无精确解且允许手续费尾差时再放宽容差
+            chosen_exps = _find_subset_match(dfs_cands, b_cents, max_bundle_size, tolerance_cents=0)
+            if chosen_exps is None and fee_tolerance_cents > 0:
+                chosen_exps = _find_subset_match(
+                    dfs_cands, b_cents, max_bundle_size, tolerance_cents=fee_tolerance_cents
+                )
+
+            if chosen_exps is None or len(chosen_exps) < 2:
+                continue
+
+            # 立即 1 对 N 消费（绝不重复核销）
+            matched_bank_indices.add(bank_idx)
+            for exp_idx in chosen_exps:
+                matched_exp_indices.add(exp_idx)
+
+            consolidated_group_count += 1
+            ordered_chosen = sorted(chosen_exps, key=lambda i: int(expenses[i].get("row_number", i)))
+            n_bundle = len(ordered_chosen)
+            sum_book = sum(exp_cents_list[i] for i in ordered_chosen)
+            total_fee_diff = sum_book - b_cents
+            if total_fee_diff != 0:
+                fee_adjusted_count += 1
+
+            # 财务分摊：前 N-1 条按账面额分摊银行实付，最后 1 条承接剩余尾差，确保 SUM(bank) == B.amount_cents
+            allocated_bank = 0
+            for pos, exp_idx in enumerate(ordered_chosen):
+                e_cents = exp_cents_list[exp_idx]
+                if pos < n_bundle - 1:
+                    share_bank = e_cents
+                    allocated_bank += share_bank
+                else:
+                    share_bank = b_cents - allocated_bank
+
+                fee_suffix = (
+                    f"，含小额手续费尾差 {abs(_cents_to_yuan(total_fee_diff)):.2f} 元"
+                    if total_fee_diff != 0 and pos == n_bundle - 1
+                    else ""
+                )
+                note = f"N对1合并付款核销 ({pos + 1}/{n_bundle}，银行总付 ¥{_cents_to_yuan(b_cents):.2f}{fee_suffix})"
+                items.append(_make_pair_item("MATCHED", exp_idx, bank_idx, e_cents, share_bank, note))
+
+    # ------------------------------------------------------------------
+    # 收尾差异归类（BOOK_ONLY / BANK_ONLY）
     # ------------------------------------------------------------------
     for exp_idx, exp in enumerate(expenses):
         if exp_idx in matched_exp_indices:
@@ -334,7 +560,7 @@ def reconcile_ledger_and_bank(
         )
 
     # ------------------------------------------------------------------
-    # 第四步：财务勾稽恒等式自检与汇总统计
+    # 财务勾稽恒等式自检与汇总统计（兼容含手续费尾差与 N 对 1 分摊）
     # ------------------------------------------------------------------
     book_total_cents = sum(exp_cents_list)
     bank_total_cents = sum(bank_cents_list)
@@ -345,6 +571,7 @@ def reconcile_ledger_and_bank(
     bank_only_items = [it for it in items if it["match_status"] == "BANK_ONLY"]
 
     matched_amount_cents = sum(it["book_amount_cents"] for it in matched_items)
+    matched_bank_amount_cents = sum(it["bank_amount_cents"] for it in matched_items)
     mismatch_book_cents = sum(it["book_amount_cents"] for it in mismatch_items)
     mismatch_bank_cents = sum(it["bank_amount_cents"] for it in mismatch_items)
     book_only_amount_cents = sum(it["book_amount_cents"] for it in book_only_items)
@@ -353,9 +580,11 @@ def reconcile_ledger_and_bank(
 
     book_balanced = (
         matched_amount_cents + mismatch_book_cents + book_only_amount_cents == book_total_cents
+        and sum(it["book_amount_cents"] for it in items) == book_total_cents
     )
     bank_balanced = (
-        matched_amount_cents + mismatch_bank_cents + bank_only_amount_cents == bank_total_cents
+        matched_bank_amount_cents + mismatch_bank_cents + bank_only_amount_cents == bank_total_cents
+        and sum(it["bank_amount_cents"] for it in items) == bank_total_cents
     )
     diff_balanced = sum(it["diff_cents"] for it in items) == net_diff_cents
     is_balanced = bool(book_balanced and bank_balanced and diff_balanced)
@@ -385,6 +614,8 @@ def reconcile_ledger_and_bank(
         "bank_only_amount": _cents_to_yuan(bank_only_amount_cents),
         "match_rate": match_rate,
         "is_balanced": is_balanced,
+        "consolidated_group_count": consolidated_group_count,
+        "fee_adjusted_count": fee_adjusted_count,
     }
 
     return {"summary": summary, "items": items}

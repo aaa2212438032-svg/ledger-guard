@@ -152,14 +152,27 @@ class LedgerGuardAPIClient:
         filename: str,
         file_bytes: bytes,
         date_tolerance_days: int = 3,
+        enable_consolidated_matching: bool | None = None,
+        fee_tolerance_yuan: str | float | None = None,
+        max_bundle_size: int | None = None,
+        enable_fuzzy_counterparty: bool | None = None,
     ) -> dict[str, Any]:
-        """上传银行对账单 CSV 并执行指定批次的银企对账。"""
+        """上传银行对账单 CSV 并执行指定批次的银企对账（可选透传 v3.3 合并付款与手续费容差参数）。"""
+        params: dict[str, Any] = {"date_tolerance_days": int(date_tolerance_days)}
+        if enable_consolidated_matching is not None:
+            params["enable_consolidated_matching"] = bool(enable_consolidated_matching)
+        if fee_tolerance_yuan is not None:
+            params["fee_tolerance_yuan"] = str(fee_tolerance_yuan)
+        if max_bundle_size is not None:
+            params["max_bundle_size"] = int(max_bundle_size)
+        if enable_fuzzy_counterparty is not None:
+            params["enable_fuzzy_counterparty"] = bool(enable_fuzzy_counterparty)
         return self._request(
             "POST",
             f"/api/v1/batches/{int(batch_id)}/reconcile",
             timeout=30.0,
             files={"file": (filename, file_bytes, "text/csv")},
-            params={"date_tolerance_days": int(date_tolerance_days)},
+            params=params,
         )
 
     def get_batch_reconciliation(self, batch_id: int) -> dict[str, Any]:

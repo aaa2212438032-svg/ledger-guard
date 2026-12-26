@@ -150,6 +150,8 @@ class ReconciliationSummary(BaseModel):
     match_rate: float
     is_balanced: bool
     dirty_bank_rows: int = 0
+    consolidated_group_count: int = 0
+    fee_adjusted_count: int = 0
 
 
 class ReconciliationItem(BaseModel):

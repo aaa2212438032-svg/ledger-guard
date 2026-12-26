@@ -584,6 +584,7 @@ def get_bank_reconciliation(db_path: str | Path, batch_id: int) -> dict[str, Any
         bank_total_cents = 0
         matched_count = 0
         matched_amount_cents = 0
+        matched_bank_amount_cents = 0
         mismatch_count = 0
         mismatch_book_cents = 0
         mismatch_bank_cents = 0
@@ -592,6 +593,8 @@ def get_bank_reconciliation(db_path: str | Path, batch_id: int) -> dict[str, Any
         bank_only_count = 0
         bank_only_amount_cents = 0
         total_book_records = 0
+        bank_stmt_ref_counts: dict[int, int] = {}
+        fee_adjusted_count = 0
 
         for row in rows:
             status = str(row["match_status"])
@@ -605,7 +608,13 @@ def get_bank_reconciliation(db_path: str | Path, batch_id: int) -> dict[str, Any
             if status == "MATCHED":
                 matched_count += 1
                 matched_amount_cents += book_c
+                matched_bank_amount_cents += bank_c
                 total_book_records += 1
+                if diff_c != 0:
+                    fee_adjusted_count += 1
+                if row["bank_statement_id"] is not None:
+                    bsid = int(row["bank_statement_id"])
+                    bank_stmt_ref_counts[bsid] = bank_stmt_ref_counts.get(bsid, 0) + 1
             elif status == "AMOUNT_MISMATCH":
                 mismatch_count += 1
                 mismatch_book_cents += book_c
@@ -649,9 +658,10 @@ def get_bank_reconciliation(db_path: str | Path, batch_id: int) -> dict[str, Any
 
         net_diff_cents = book_total_cents - bank_total_cents
         book_ok = (matched_amount_cents + mismatch_book_cents + book_only_amount_cents) == book_total_cents
-        bank_ok = (matched_amount_cents + mismatch_bank_cents + bank_only_amount_cents) == bank_total_cents
+        bank_ok = (matched_bank_amount_cents + mismatch_bank_cents + bank_only_amount_cents) == bank_total_cents
         diff_ok = sum(it["diff_cents"] for it in items) == net_diff_cents
         match_rate = round(matched_count / total_book_records * 100.0, 2) if total_book_records > 0 else 0.0
+        consolidated_group_count = sum(1 for cnt in bank_stmt_ref_counts.values() if cnt >= 2)
 
         summary = {
             "book_total_cents": book_total_cents,
@@ -672,6 +682,8 @@ def get_bank_reconciliation(db_path: str | Path, batch_id: int) -> dict[str, Any
             "bank_only_amount": cents_to_yuan(bank_only_amount_cents),
             "match_rate": match_rate,
             "is_balanced": bool(book_ok and bank_ok and diff_ok),
+            "consolidated_group_count": consolidated_group_count,
+            "fee_adjusted_count": fee_adjusted_count,
         }
 
         return {

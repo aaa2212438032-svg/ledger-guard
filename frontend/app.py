@@ -190,7 +190,7 @@ with st.sidebar:
             <span class="lg-brand-mark">LG</span>
             <div>
                 <div class="lg-brand-name">LedgerGuard</div>
-                <div class="lg-brand-sub">财务审计风控工作台 · v3.2</div>
+                <div class="lg-brand-sub">财务审计风控工作台 · v3.3</div>
             </div>
         </div>
         """,
@@ -1002,17 +1002,38 @@ with tab_recon:
             key="btn_demo_recon",
         )
 
+    opt_c1, opt_c2, _ = st.columns([1.4, 1.1, 2.5], gap="medium")
+    with opt_c1:
+        enable_consolidated = st.checkbox(
+            "启用 N 对 1 合并付款核销",
+            value=True,
+            key="bank_enable_consolidated",
+        )
+    with opt_c2:
+        fee_tolerance_yuan = st.number_input(
+            "允许小额手续费尾差（元）",
+            min_value=0.0,
+            max_value=50.0,
+            value=5.0,
+            step=1.0,
+            format="%.2f",
+            key="bank_fee_tolerance_yuan",
+        )
+
     if run_recon_btn:
         if bank_file is None:
             st.warning("请先上传银行对账单 `.csv` 文件，或点击「一键载入演示银行流水」。")
         else:
             try:
-                with st.spinner("正在执行两轮 1 对 1 银企核销与恒等式校验..."):
+                with st.spinner("正在执行 4 轮分层银企核销与恒等式校验..."):
                     st.session_state["reconciliation"] = client.upload_bank_reconciliation(
                         batch_id=batch_id,
                         filename=bank_file.name,
                         file_bytes=bank_file.getvalue(),
                         date_tolerance_days=int(tolerance_days),
+                        enable_consolidated_matching=bool(enable_consolidated),
+                        fee_tolerance_yuan=f"{fee_tolerance_yuan:.2f}",
+                        enable_fuzzy_counterparty=bool(enable_consolidated),
                     )
                     st.session_state["workpaper_bytes"] = None
             except APIClientError as exc:
@@ -1027,6 +1048,9 @@ with tab_recon:
                     filename=demo_bank_name,
                     file_bytes=demo_bank_bytes,
                     date_tolerance_days=int(tolerance_days),
+                    enable_consolidated_matching=bool(enable_consolidated),
+                    fee_tolerance_yuan=f"{fee_tolerance_yuan:.2f}",
+                    enable_fuzzy_counterparty=bool(enable_consolidated),
                 )
                 st.session_state["workpaper_bytes"] = None
         except APIClientError as exc:

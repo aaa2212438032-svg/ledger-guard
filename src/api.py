@@ -61,6 +61,7 @@ from src.storage import (
     save_audit_run,
     save_bank_reconciliation,
     update_alert_review,
+    yuan_to_cents,
 )
 from src.workpaper import build_audit_workpaper_bytes
 
@@ -468,6 +469,8 @@ def _format_reconciliation_response(
             match_rate=float(summary["match_rate"]),
             is_balanced=bool(summary["is_balanced"]),
             dirty_bank_rows=dirty_bank_rows,
+            consolidated_group_count=int(summary.get("consolidated_group_count", 0)),
+            fee_adjusted_count=int(summary.get("fee_adjusted_count", 0)),
         ),
         items=[
             ReconciliationItem(
@@ -500,13 +503,27 @@ async def reconcile_batch_with_bank(
     batch_id: int,
     file: UploadFile = File(...),
     date_tolerance_days: int = 3,
+    enable_consolidated_matching: bool = False,
+    fee_tolerance_yuan: Decimal = Decimal("0"),
+    max_bundle_size: int = 5,
+    enable_fuzzy_counterparty: bool = False,
     db_path: Path = Depends(get_db_path),
 ) -> ReconciliationResponse:
-    """上传银行对账单 CSV，与指定批次的账面报销流水执行两轮 1 对 1 银企对账并落库。"""
+    """上传银行对账单 CSV，与指定批次账面流水执行银企对账并落库（默认参数 100% 兼容 v2.2）。"""
     if date_tolerance_days < 0 or date_tolerance_days > 15:
         raise HTTPException(
             status_code=400,
             detail="date_tolerance_days 必须在 0 到 15 之间",
+        )
+    if fee_tolerance_yuan < 0 or fee_tolerance_yuan > Decimal("50"):
+        raise HTTPException(
+            status_code=400,
+            detail="fee_tolerance_yuan 必须在 0 到 50 之间",
+        )
+    if max_bundle_size < 2 or max_bundle_size > 8:
+        raise HTTPException(
+            status_code=400,
+            detail="max_bundle_size 必须在 2 到 8 之间",
         )
 
     init_db(db_path)
@@ -543,6 +560,10 @@ async def reconcile_batch_with_bank(
         expenses=expenses,
         bank_txs=clean_bank_txs,
         date_tolerance_days=date_tolerance_days,
+        fee_tolerance_cents=yuan_to_cents(fee_tolerance_yuan),
+        enable_consolidated_matching=enable_consolidated_matching,
+        max_bundle_size=max_bundle_size,
+        enable_fuzzy_counterparty=enable_fuzzy_counterparty,
     )
     save_bank_reconciliation(
         db_path=db_path,
