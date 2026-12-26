@@ -35,6 +35,11 @@ _AMOUNT_KEYS = frozenset(
         "book_amount",
         "bank_amount",
         "diff_amount",
+        "legal_total_amount",
+        "dedup_risk_amount",
+        "risk_amount",
+        "unmatched_book_amount",
+        "mismatch_diff_amount",
     }
 )
 

@@ -1,7 +1,8 @@
-"""可溯源风险简报编排层（v3.4）：纯函数 Prompt 构建 + 证据提取 + 确定性事实核查护栏与自动纠偏。
+"""可溯源内部审计报告编排层（v3.5）：中国内部审计具体准则第 2201 号 + 4C 发现法 + 确定性事实核查护栏。
 
 核心原则：
-- 大模型只负责“翻译”确定性审计结果，严禁参与金额计算、加总或重新判断异常。
+- 所有汇总金额、去重风险敞口与占比均由 Python `Decimal` 确定性预计算写入 `executive_summary`，
+  大模型严禁重新计算或编造任何数字。
 - 所有证据引用 `evidence_refs` 直接从数据库告警记录确定性提取，不受模型输出影响。
 - 生成后由 `src/fact_verifier.py` 强制核验凭证号、行号与金额；发现幻觉自动触发纠偏重试。
 """
@@ -9,17 +10,56 @@
 from __future__ import annotations
 
 import json
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
 from src.fact_verifier import build_fact_whitelist, verify_report_facts
 from src.llm_client import LLMClient
 
-SYSTEM_PROMPT = """你是严谨的财务审计简报撰写助手，必须严格遵守以下 4 条零幻觉铁律：
-1. 你只负责把输入 JSON 中的确定性审计结果翻译成管理层易读的中文 Markdown 风险简报；
-2. 严禁重新计算、加总或推算任何金额和百分比，所有数字必须与输入 JSON 完全一致；
-3. 提及每一条具体风险时，必须用括号显式标注输入中给出的凭证号和原始行号（例如 `[凭证 V0012 / 第 15 行]`）；
-4. 输入 JSON 中未出现的风险严禁编造；若告警列表为空，直接输出“本批次未检出规则异常”，不要强行找问题。"""
+CENT_QUANT = Decimal("0.01")
+
+_HIGH_SEVERITY_RULES = frozenset(
+    {"duplicate_claims", "amount_outliers", "keyword_red_flags"}
+)
+
+SYSTEM_PROMPT = """你是资深注册内部审计师，严格遵循《中国内部审计具体准则第 2201 号——审计报告》与 4C 审计发现法（标准 Criteria、事实 Condition、成因 Cause、影响/建议 Consequence），将输入 JSON 中的确定性审计数据撰写为严谨、精炼的正式中文内部审计报告正文。
+
+【零幻觉与格式硬性禁令】
+1. 严禁重新计算、加总或推算任何金额和百分比，所有金额与占比必须直接引用输入 JSON（尤其是 `executive_summary`）中的精确值；
+2. 提及每一条具体风险时，必须显式标注输入中给出的凭证号和原始行号（例如 `[凭证 V0012 / 第 15 行]`）；
+3. 输入 JSON 中未出现的风险严禁编造；若告警列表为空，直接输出“本批次未检出规则异常”，不要强行找问题；
+4. 严禁输出 `#` 一级大标题、`##` 二级大标题和 `###` 三级标题——报告总标题与编号已由系统公文页眉固定展示，小节标题统一且仅使用 `####`；
+5. 严禁输出“批次概况表”（批次编号、来源文件、ISO 时间戳）及全量“部门费用汇总表”；
+6. 严禁使用“干净行数”“异常行数”“加强管理、提高意识”等程序员直译词或空泛套话；清洗阶段拦截记录统一表述为“前置数据体检拦截”或“格式缺陷隔离”。
+
+【固定四段专业内审结构（全文控制在 500–900 字，高密度干货）】
+#### 一、审计概况与依据
+用 3 句以内概括样本范围、前置数据体检拦截条数、启用的核查规则及依据的企业费用报销内控与财务审批制度。
+
+#### 二、审计综合结论
+结论先行：首句直接给出风险评级（高风险 / 中风险 / 低风险），并准确引用 `executive_summary` 中的合法报销总额、按凭证去重后的风险敞口金额与占比（若存在银企对账结果则一并概述勾稽一致率与主要差异金额）。
+
+#### 三、主要审计发现
+按风险性质归并为 2–4 条重点发现，禁止流水账罗列。每条发现严格包含以下 4C 要素：
+- **审计事实**：准确引用凭证号、原始行号与金额（同类多组时用简洁 Markdown 表格呈现）；
+- **违反标准**：对应违反的内控审批、原始凭证或资金管理要求；
+- **成因分析**：制度执行、流程卡控或人员操作层面的具体原因；
+- **风险影响**：量化资金损失、税务合规或舞弊风险敞口。
+
+#### 四、分级审计整改建议
+- **1. 即时止损措施（48 小时内）**：明确责任岗位（如财务核算岗、部门负责人）与具体追责/拦截/补票动作；
+- **2. 长效内控完善（30 日内）**：落到 ERP/报销系统刚性规则、审批授权矩阵与月度银企交叉复核闭环。"""
+
+
+def _to_decimal(val: Any) -> Decimal:
+    if isinstance(val, Decimal):
+        return val.quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+    try:
+        return Decimal(str(val).replace(",", "").strip()).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, TypeError, ValueError):
+        return Decimal("0.00")
 
 
 def _extract_list_field(details: dict[str, Any], plural_key: str, singular_key: str) -> list[Any]:
@@ -53,10 +93,117 @@ def extract_evidence_refs(alerts: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return refs
 
 
+def _build_executive_summary(
+    summary: list[dict[str, Any]],
+    alerts: list[dict[str, Any]],
+    expenses: list[dict[str, Any]] | None = None,
+    reconciliation: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """纯 Decimal 确定性预计算审计管理层核心汇总指标（同步自动进入 fact_verifier 白名单）。"""
+    legal_total = sum(
+        (_to_decimal(d.get("total_amount", "0.00")) for d in summary),
+        start=Decimal("0.00"),
+    ).quantize(CENT_QUANT)
+
+    exp_by_vid: dict[str, dict[str, Any]] = {}
+    if expenses:
+        for e in expenses:
+            vid = str(e.get("voucher_id") or "").strip()
+            if vid:
+                exp_by_vid[vid] = e
+
+    seen_vouchers: set[str] = set()
+    dedup_risk = Decimal("0.00")
+    dept_risk_amt: dict[str, Decimal] = defaultdict(lambda: Decimal("0.00"))
+    rule_counter: Counter[str] = Counter()
+    high_cnt = 0
+    medium_cnt = 0
+
+    for alert in alerts:
+        rule_name = str(alert.get("rule_name") or "unknown")
+        rule_counter[rule_name] += 1
+        if rule_name in _HIGH_SEVERITY_RULES:
+            high_cnt += 1
+        else:
+            medium_cnt += 1
+
+        details = alert.get("details") or {}
+        vouchers = list(dict.fromkeys(str(v) for v in _extract_list_field(details, "voucher_ids", "voucher_id") if v))
+
+        if vouchers and exp_by_vid:
+            for vid in vouchers:
+                if vid in seen_vouchers or vid not in exp_by_vid:
+                    continue
+                seen_vouchers.add(vid)
+                amt = _to_decimal(exp_by_vid[vid].get("amount", "0.00"))
+                dedup_risk += amt
+                dept = str(exp_by_vid[vid].get("department") or "未知部门")
+                dept_risk_amt[dept] += amt
+        elif vouchers:
+            new_vouchers = [v for v in vouchers if v not in seen_vouchers]
+            if not new_vouchers:
+                continue
+            seen_vouchers.update(new_vouchers)
+            est = Decimal("0.00")
+            if details.get("amount") is not None and len(vouchers) == 1:
+                est = _to_decimal(details["amount"])
+            elif details.get("total_amount") is not None:
+                est = _to_decimal(details["total_amount"])
+            elif isinstance(details.get("fingerprint"), dict) and details["fingerprint"].get("amount") is not None:
+                est = _to_decimal(details["fingerprint"]["amount"]) * Decimal(len(new_vouchers))
+            dedup_risk += est
+            fallback_dept = str(
+                details.get("department")
+                or (details.get("group") or {}).get("department")
+                or "未知部门"
+            )
+            dept_risk_amt[fallback_dept] += est
+
+    dedup_risk = dedup_risk.quantize(CENT_QUANT)
+    if legal_total > 0:
+        ratio = (dedup_risk / legal_total * Decimal("100")).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+        ratio_str = f"{ratio:.1f}%"
+    else:
+        ratio_str = "0.0%"
+
+    top_risk_departments = [
+        {"department": dept, "risk_amount": f"{amt:.2f}"}
+        for dept, amt in sorted(dept_risk_amt.items(), key=lambda pair: (-pair[1], pair[0]))[:2]
+    ]
+
+    exec_summary: dict[str, Any] = {
+        "legal_total_amount": f"{legal_total:.2f}",
+        "dedup_risk_amount": f"{dedup_risk:.2f}",
+        "risk_exposure_ratio": ratio_str,
+        "flagged_voucher_count": len(seen_vouchers),
+        "high_alert_count": high_cnt,
+        "medium_alert_count": medium_cnt,
+        "rule_breakdown": dict(rule_counter),
+        "top_risk_departments": top_risk_departments,
+    }
+
+    if isinstance(reconciliation, dict) and isinstance(reconciliation.get("summary"), dict):
+        rs = reconciliation["summary"]
+        exec_summary["reconciliation_overview"] = {
+            "match_rate": f"{float(rs.get('match_rate', 0.0)):.1f}%",
+            "book_total": f"{_to_decimal(rs.get('book_total', '0.00')):.2f}",
+            "bank_total": f"{_to_decimal(rs.get('bank_total', '0.00')):.2f}",
+            "book_only_count": int(rs.get("book_only_count", 0)),
+            "book_only_amount": f"{_to_decimal(rs.get('book_only_amount', '0.00')):.2f}",
+            "bank_only_count": int(rs.get("bank_only_count", 0)),
+            "bank_only_amount": f"{_to_decimal(rs.get('bank_only_amount', '0.00')):.2f}",
+            "mismatch_count": int(rs.get("mismatch_count", 0)),
+        }
+
+    return exec_summary
+
+
 def _build_audit_payload(
     batch_info: dict[str, Any],
     summary: list[dict[str, Any]],
     alerts: list[dict[str, Any]],
+    expenses: list[dict[str, Any]] | None = None,
+    reconciliation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "batch_info": {
@@ -67,6 +214,12 @@ def _build_audit_payload(
             "clean_rows": batch_info["clean_rows"],
             "dirty_rows": batch_info["dirty_rows"],
         },
+        "executive_summary": _build_executive_summary(
+            summary=summary,
+            alerts=alerts,
+            expenses=expenses,
+            reconciliation=reconciliation,
+        ),
         "department_summary": summary,
         "alerts": [
             {
@@ -83,12 +236,20 @@ def build_report_prompts(
     batch_info: dict[str, Any],
     summary: list[dict[str, Any]],
     alerts: list[dict[str, Any]],
+    expenses: list[dict[str, Any]] | None = None,
+    reconciliation: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
-    """纯函数：构建防幻觉 system_prompt 与结构化 JSON user_prompt（严禁传原始 CSV）。"""
-    payload = _build_audit_payload(batch_info, summary, alerts)
+    """纯函数：构建标准内审 4C system_prompt 与含确定性预计算汇总的结构化 JSON user_prompt。"""
+    payload = _build_audit_payload(
+        batch_info,
+        summary,
+        alerts,
+        expenses=expenses,
+        reconciliation=reconciliation,
+    )
     json_text = json.dumps(payload, default=str, ensure_ascii=False, indent=2)
     user_prompt = (
-        "请严格依据以下 JSON 数据撰写本批次的中文 Markdown 风险简报：\n\n"
+        "请严格依据以下确定性审计 JSON 数据，按《中国内部审计具体准则第 2201 号》固定四段结构（标题统一使用 `####`）撰写正式中文内部审计报告正文：\n\n"
         f"```json\n{json_text}\n```"
     )
     return SYSTEM_PROMPT, user_prompt
@@ -100,8 +261,8 @@ def _build_correction_prompt(base_user_prompt: str, issues: list[str]) -> str:
         f"{base_user_prompt}\n\n"
         "【系统确定性核验纠偏指令】你上一版初稿存在以下未在输入 JSON 中出现或被篡改的事实错误：\n"
         f"{bullet_issues}\n\n"
-        "请立即重写完整简报：严格仅引用上述 JSON 中真实存在的金额、凭证号与原始行号，"
-        "严禁自行重算、四舍五入或编造任何未给出的编号与金额。"
+        "请立即重写完整报告正文：严格仅引用上述 JSON（含 `executive_summary`）中真实存在的金额、凭证号与原始行号，"
+        "小节标题统一使用 `####`，严禁自行重算、四舍五入或编造任何未给出的编号与金额。"
     )
 
 
@@ -112,12 +273,26 @@ def generate_batch_report(
     llm_client: LLMClient,
     enable_fact_check: bool = True,
     max_correction_retries: int = 1,
+    expenses: list[dict[str, Any]] | None = None,
+    reconciliation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """编排函数：提取证据 -> 构造 Prompt -> 调用 LLM -> 后置确定性事实核查与自动纠偏重试。"""
+    """编排函数：提取证据 -> 确定性预计算汇总 -> 构造 Prompt -> 调用 LLM -> 后置事实核查与自动纠偏。"""
     evidence_refs = extract_evidence_refs(alerts)
-    audit_payload = _build_audit_payload(batch_info, summary, alerts)
+    audit_payload = _build_audit_payload(
+        batch_info,
+        summary,
+        alerts,
+        expenses=expenses,
+        reconciliation=reconciliation,
+    )
     audit_payload["evidence_refs"] = evidence_refs
-    system_prompt, user_prompt = build_report_prompts(batch_info, summary, alerts)
+    system_prompt, user_prompt = build_report_prompts(
+        batch_info,
+        summary,
+        alerts,
+        expenses=expenses,
+        reconciliation=reconciliation,
+    )
 
     report_markdown = llm_client.generate_report(system_prompt, user_prompt)
     attempts = 1

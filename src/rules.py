@@ -509,66 +509,6 @@ def detect_timing_anomalies(
     return alerts
 
 
-_RULE_BASE_WEIGHTS: dict[str, int] = {
-    "duplicate_claims": 45,
-    "keyword_red_flags": 40,
-    "split_approvals": 35,
-    "split_approvals_window": 35,
-    "amount_outliers": 30,
-    "timing_anomalies": 20,
-}
-
-
-def compute_voucher_risk_scores(alerts: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """凭证级多信号综合风险评分（v3.2）：聚合同一凭证命中的多条规则并叠加协同加权。
-
-    支持直接传入已落库告警格式（含 rule_name + details）或带 rule_name 的扁平告警字典。
-    返回按 risk_score 降序排列的列表，每项包含：
-        voucher_id, risk_score (0-100), risk_level (CRITICAL/HIGH/MEDIUM), rules_hit, rule_count
-    """
-    rules_by_voucher: dict[str, list[str]] = defaultdict(list)
-
-    for alert in alerts:
-        rule_name = str(alert.get("rule_name") or "unknown")
-        details = alert.get("details") if isinstance(alert.get("details"), dict) else alert
-
-        vouchers: list[str] = []
-        if isinstance(details.get("voucher_ids"), list):
-            vouchers.extend(str(v) for v in details["voucher_ids"] if v)
-        elif details.get("voucher_id"):
-            vouchers.append(str(details["voucher_id"]))
-
-        for vid in vouchers:
-            if rule_name not in rules_by_voucher[vid]:
-                rules_by_voucher[vid].append(rule_name)
-
-    scored: list[dict[str, Any]] = []
-    for vid, hit_rules in rules_by_voucher.items():
-        base_score = sum(_RULE_BASE_WEIGHTS.get(r, 20) for r in hit_rules)
-        synergy_bonus = 15 * (len(hit_rules) - 1) if len(hit_rules) >= 2 else 0
-        final_score = min(100, base_score + synergy_bonus)
-
-        if final_score >= 75:
-            level = "CRITICAL"
-        elif final_score >= 45:
-            level = "HIGH"
-        else:
-            level = "MEDIUM"
-
-        scored.append(
-            {
-                "voucher_id": vid,
-                "risk_score": final_score,
-                "risk_level": level,
-                "rules_hit": hit_rules,
-                "rule_count": len(hit_rules),
-            }
-        )
-
-    scored.sort(key=lambda item: (-item["risk_score"], item["voucher_id"]))
-    return scored
-
-
 def detect_keyword_red_flags(
     clean_records: list[dict[str, Any]],
     keywords: tuple[str, ...] = DEFAULT_RED_FLAG_KEYWORDS,

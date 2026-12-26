@@ -203,3 +203,73 @@ def test_fastapi_report_verification_field_and_architecture_guard(tmp_path: Path
         content = py_file.read_text(encoding="utf-8")
         assert "import src" not in content
         assert "from src" not in content
+
+
+def test_executive_summary_precomputed_and_whitelisted() -> None:
+    """场景 7：executive_summary 精确预计算 legal_total_amount 与去重 dedup_risk_amount 并自动入白名单。"""
+    from src.reporter import _build_audit_payload
+
+    batch_info, summary, alerts = _sample_context()
+    expenses = [
+        {"voucher_id": "V2026-0140", "department": "市场部", "amount": Decimal("2700.00")},
+        {"voucher_id": "V2026-0145", "department": "市场部", "amount": Decimal("2600.00")},
+        {"voucher_id": "V2026-0023", "department": "销售部", "amount": Decimal("1280.00")},
+        {"voucher_id": "V2026-0024", "department": "销售部", "amount": Decimal("1280.00")},
+    ]
+    # 故意让 V2026-0140 同时命中两条规则，验证去重不重复累加
+    alerts_dup = [
+        *alerts,
+        {
+            "rule_name": "keyword_red_flags",
+            "summary": "无票补登",
+            "details": {"voucher_id": "V2026-0140", "row_number": 141, "amount": Decimal("2700.00")},
+        },
+    ]
+    payload = _build_audit_payload(batch_info, summary, alerts_dup, expenses=expenses)
+    es = payload["executive_summary"]
+    assert es["legal_total_amount"] == "7860.00"
+    assert es["dedup_risk_amount"] == "7860.00"
+    assert es["risk_exposure_ratio"] == "100.0%"
+    assert es["flagged_voucher_count"] == 4
+
+    whitelist = build_fact_whitelist(payload)
+    assert Decimal("7860.00") in whitelist["amounts"]
+
+    # 标准四段 4C 内审报告直接引用 executive_summary 金额，一次 PASSED
+    fake = ScriptedFakeLLM(
+        [
+            "#### 一、审计概况与依据\n本次核查覆盖 200 条报销记录，前置数据体检拦截 3 条。\n"
+            "#### 二、审计综合结论\n本批次评级为高风险，合法报销总额 ¥7,860.00，去重风险敞口 ¥7,860.00（占 100.0%）。\n"
+            "#### 三、主要审计发现\n- **审计事实**：拆单合计 ¥5,300.00 [凭证 V2026-0140、V2026-0145 / 第 141、146 行]。\n"
+            "#### 四、分级审计整改建议\n- **1. 即时止损措施**：48 小时内暂停打款并补齐审批。"
+        ]
+    )
+    res = generate_batch_report(batch_info, summary, alerts_dup, fake, expenses=expenses)
+    assert res["verification"]["status"] == "PASSED"
+    assert fake.call_count == 1
+
+
+def test_memo_header_and_grouped_evidence_xss_safe() -> None:
+    """场景 8：公文页眉与按规则分组证据列表均全量 html.escape() 防 XSS。"""
+    from frontend.styles import render_grouped_evidence_list, render_memo_header
+
+    evil = '<script>alert("xss")</script>'
+    header_html = render_memo_header(
+        batch_id=12,
+        source_file=evil,
+        model_name=evil,
+        human_ts="2026-12-26 20:00",
+        verification={"status": "PASSED", "checked_vouchers_count": 4, "checked_amounts_count": 2},
+    )
+    ev_html = render_grouped_evidence_list(
+        [
+            {"rule_name": "duplicate_claims", "summary": evil, "voucher_ids": [evil], "row_numbers": [2]},
+            {"rule_name": "split_approvals_window", "summary": "跨日拆单", "voucher_ids": ["V2"], "row_numbers": [3]},
+        ]
+    )
+    assert "LG-IA-2026-0012" in header_html
+    assert "<script>" not in header_html
+    assert "&lt;script&gt;" in header_html
+    assert "<script>" not in ev_html
+    assert "&lt;script&gt;" in ev_html
+    assert ev_html.index("重复报销") < ev_html.index("跨日拆单")  # 高危排前

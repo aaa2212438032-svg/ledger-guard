@@ -260,7 +260,7 @@ def is_low_amount_denoised_candidate(
     materiality_threshold: Decimal,
     enable_timing_rules: bool,
 ) -> bool:
-    """判断未命中告警的流水是否属于低于重要性门槛而被降噪的周末小额记录。"""
+    """判断未命中告警的流水是否属于低于重要性门槛而被降噪的周末小额记录（纯通用口径）。"""
     if materiality_threshold <= 0:
         return False
     amt = Decimal(str(expense.get("amount", "0.00")))
@@ -273,7 +273,203 @@ def is_low_amount_denoised_candidate(
                 return True
         except ValueError:
             pass
-    note = str(expense.get("note", ""))
-    if "低额" in note and "噪音" in note:
-        return True
     return False
+
+
+_VOUCHER_RULE_WEIGHTS: dict[str, int] = {
+    "duplicate_claims": 45,
+    "keyword_red_flags": 40,
+    "split_approvals": 35,
+    "split_approvals_window": 35,
+    "amount_outliers": 30,
+    "timing_anomalies": 20,
+}
+
+_RISK_LEVEL_LABEL_MAP: dict[str, str] = {
+    "CRITICAL": "极危",
+    "HIGH": "高危",
+    "MEDIUM": "中危",
+}
+
+
+def build_voucher_investigation_queue(
+    expenses: list[dict[str, Any]],
+    alerts: list[dict[str, Any]],
+    reconciliation: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """构建凭证级 360° 原地核查队列（v3.5）。
+
+    聚合逻辑：
+    - 按 `voucher_id` 聚合该凭证命中的全部告警、原始流水信息及银企对账状态；
+    - 0-100 综合风险分：规则基础权重 + 多规则协同(+15/条) + 银企 BOOK_ONLY/AMOUNT_MISMATCH(+20)，封顶 100；
+    - 提取白盒可解释证据（实体归一化变体、对数 IQR 上边缘阈值等）；
+    - 按综合风险分降序、金额降序排列。
+    """
+    expense_by_voucher = {
+        str(e.get("voucher_id", "")): e for e in expenses if e.get("voucher_id")
+    }
+    recon_by_voucher: dict[str, dict[str, Any]] = {}
+    if isinstance(reconciliation, dict):
+        for r_item in reconciliation.get("items") or []:
+            vid = str(r_item.get("voucher_id") or "").strip()
+            if vid:
+                recon_by_voucher[vid] = r_item
+
+    alerts_by_voucher: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for alert in alerts:
+        vouchers = list(dict.fromkeys(extract_alert_voucher_ids(alert)))
+        for vid in vouchers:
+            if vid:
+                alerts_by_voucher[vid].append(alert)
+
+    queue: list[dict[str, Any]] = []
+    for vid, v_alerts in alerts_by_voucher.items():
+        exp = expense_by_voucher.get(vid, {})
+        amt = Decimal(str(exp.get("amount", "0.00"))) if exp else Decimal("0.00")
+
+        # 计算去重规则列表与综合风险分
+        unique_rules: list[str] = []
+        rule_labels: list[str] = []
+        explain_tags: list[str] = []
+        review_statuses: list[str] = []
+
+        for alert in v_alerts:
+            r_name = str(alert.get("rule_name", "unknown"))
+            r_label, _ = get_rule_meta(r_name)
+            if r_name not in unique_rules:
+                unique_rules.append(r_name)
+                rule_labels.append(r_label)
+            review_statuses.append(str(alert.get("review_status") or "PENDING"))
+
+            details = alert.get("details") or {}
+            # 提取实体归一化白盒标签
+            vendors_inv = details.get("vendors_involved") or (details.get("group") or {}).get("vendors_involved")
+            canonical_v = details.get("canonical_vendor") or (details.get("group") or {}).get("vendor")
+            if isinstance(vendors_inv, list) and len(vendors_inv) >= 2 and canonical_v:
+                tag = f"实体归一化：{' / '.join(str(x) for x in vendors_inv)} → {canonical_v}"
+                if tag not in explain_tags:
+                    explain_tags.append(tag)
+
+            # 提取 log_iqr 阈值白盒标签
+            if details.get("method") == "log_iqr" and details.get("upper_bound") is not None:
+                try:
+                    ub = Decimal(str(details["upper_bound"])).quantize(Decimal("0.01"))
+                    tag = f"对数 IQR 阈值 ¥{ub:,.2f}（抗右偏误报）"
+                except Exception:
+                    tag = f"对数 IQR 阈值 ¥{details['upper_bound']}（抗右偏误报）"
+                if tag not in explain_tags:
+                    explain_tags.append(tag)
+
+        base_score = sum(_VOUCHER_RULE_WEIGHTS.get(r, 20) for r in unique_rules)
+        synergy_bonus = 15 * (len(unique_rules) - 1) if len(unique_rules) >= 2 else 0
+        recon_item = recon_by_voucher.get(vid)
+        recon_status = str(recon_item.get("match_status", "")) if recon_item else None
+        recon_bonus = 20 if recon_status in ("BOOK_ONLY", "AMOUNT_MISMATCH") else 0
+        final_score = min(100, base_score + synergy_bonus + recon_bonus)
+
+        if final_score >= 75:
+            risk_level = "CRITICAL"
+        elif final_score >= 45:
+            risk_level = "HIGH"
+        else:
+            risk_level = "MEDIUM"
+
+        # 汇总复核状态：任一待核查 -> PENDING；否则任一确认异常 -> CONFIRMED；否则 FALSE_POSITIVE
+        if "PENDING" in review_statuses:
+            agg_review = "PENDING"
+        elif "CONFIRMED" in review_statuses:
+            agg_review = "CONFIRMED"
+        else:
+            agg_review = "FALSE_POSITIVE"
+
+        # 兜底部门 / 日期 / 行号
+        first_details = v_alerts[0].get("details") or {}
+        dept_val = str(
+            exp.get("department")
+            or first_details.get("department")
+            or (first_details.get("group") or {}).get("department")
+            or "—"
+        )
+        date_val = str(exp.get("expense_date") or first_details.get("expense_date") or "—")
+        row_val = exp.get("row_number")
+        if row_val is None:
+            rns = extract_alert_row_numbers(v_alerts[0])
+            row_val = rns[0] if rns else "—"
+
+        queue.append(
+            {
+                "voucher_id": vid,
+                "risk_score": final_score,
+                "risk_level": risk_level,
+                "risk_level_label": _RISK_LEVEL_LABEL_MAP.get(risk_level, "中危"),
+                "amount": amt,
+                "department": dept_val,
+                "category": str(exp.get("category") or first_details.get("category") or "—"),
+                "vendor": str(exp.get("vendor") or first_details.get("vendor") or "—"),
+                "expense_date": date_val,
+                "row_number": row_val,
+                "note": str(exp.get("note") or ""),
+                "rules_hit": unique_rules,
+                "rule_labels": rule_labels,
+                "rule_count": len(unique_rules),
+                "alerts": v_alerts,
+                "alert_count": len(v_alerts),
+                "review_status": agg_review,
+                "recon_item": recon_item,
+                "recon_status": recon_status,
+                "explain_tags": explain_tags,
+            }
+        )
+
+    queue.sort(key=lambda item: (-item["risk_score"], -item["amount"], item["voucher_id"]))
+    return queue
+
+
+def group_consolidated_reconciliation(
+    recon_items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """从银企对账明细中提取同一 `bank_tx_id` 对应 >= 2 笔 `MATCHED` 报销的 N 对 1 合并付款组。"""
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for item in recon_items:
+        if str(item.get("match_status", "")) != "MATCHED":
+            continue
+        btx = str(item.get("bank_tx_id") or "").strip()
+        if btx:
+            grouped[btx].append(item)
+
+    results: list[dict[str, Any]] = []
+    for btx, members in grouped.items():
+        if len(members) < 2:
+            continue
+        total_book = sum(
+            (Decimal(str(m.get("book_amount", "0.00"))) for m in members),
+            start=Decimal("0.00"),
+        )
+        total_bank = sum(
+            (Decimal(str(m.get("bank_amount", "0.00"))) for m in members),
+            start=Decimal("0.00"),
+        )
+        total_diff = (total_book - total_bank).quantize(Decimal("0.01"))
+        first = members[0]
+        results.append(
+            {
+                "bank_tx_id": btx,
+                "tx_date": str(first.get("tx_date") or "—"),
+                "counterparty": str(first.get("counterparty") or first.get("vendor") or "—"),
+                "bundle_size": len(members),
+                "total_book_amount": total_book.quantize(Decimal("0.01")),
+                "total_bank_amount": total_bank.quantize(Decimal("0.01")),
+                "total_diff_amount": total_diff,
+                "expenses": [
+                    {
+                        "voucher_id": str(m.get("voucher_id") or "—"),
+                        "expense_date": str(m.get("expense_date") or "—"),
+                        "book_amount": Decimal(str(m.get("book_amount", "0.00"))).quantize(Decimal("0.01")),
+                    }
+                    for m in members
+                ],
+            }
+        )
+
+    results.sort(key=lambda g: (g["tx_date"], g["bank_tx_id"]))
+    return results

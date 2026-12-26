@@ -425,6 +425,8 @@ def create_batch_report(
 
     summary = get_department_summary(db_path, batch_id)
     alerts = get_batch_alerts(db_path, batch_id)
+    expenses = get_batch_expenses(db_path, batch_id)
+    reconciliation = get_bank_reconciliation(db_path, batch_id)
 
     try:
         report_data = generate_batch_report(
@@ -432,6 +434,8 @@ def create_batch_report(
             summary=summary,
             alerts=alerts,
             llm_client=llm_client,
+            expenses=expenses,
+            reconciliation=reconciliation,
         )
     except LLMConfigError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

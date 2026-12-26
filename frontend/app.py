@@ -1,10 +1,11 @@
-"""LedgerGuard v2.1 财务审计工作台（极简纯白 SaaS + 真实数据架构 + 单一导航）。"""
+"""LedgerGuard v3.5 邮箱式白盒审计工作台（极简纯白 SaaS + @st.fragment + @st.dialog + 懒加载底稿）。"""
 
 from __future__ import annotations
 
 import csv
 import html
 import io
+import json
 import os
 import sys
 from decimal import Decimal
@@ -26,21 +27,37 @@ from frontend.charts import (
 )
 from frontend.demo_data import get_demo_bank_csv_bytes, get_demo_csv_bytes
 from frontend.metrics import (
+    build_voucher_investigation_queue,
     calculate_risk_exposure,
-    estimate_alert_amount,
-    extract_alert_row_numbers,
-    extract_alert_voucher_ids,
+    group_consolidated_reconciliation,
     is_low_amount_denoised_candidate,
 )
 from frontend.styles import (
     get_custom_css,
     get_rule_meta,
-    render_alert_card,
+    render_consolidated_group_card,
     render_empty_state,
-    render_evidence_card,
+    render_grouped_evidence_list,
     render_kpi_card,
+    render_memo_header,
     render_priority_risk_card,
 )
+
+BENCHMARK_SUMMARY_PATH = PROJECT_ROOT / "benchmarks" / "reports" / "v34_full_summary.json"
+
+REVIEW_STATUS_LABELS: dict[str, str] = {
+    "PENDING": "待核查",
+    "CONFIRMED": "确认异常",
+    "FALSE_POSITIVE": "已核实误报",
+}
+LABEL_TO_REVIEW_STATUS: dict[str, str] = {v: k for k, v in REVIEW_STATUS_LABELS.items()}
+
+RECON_STATUS_META: dict[str, tuple[str, str]] = {
+    "MATCHED": ("完全勾稽", "lg-badge-clean"),
+    "AMOUNT_MISMATCH": ("金额不符", "lg-badge-high"),
+    "BOOK_ONLY": ("有账无银", "lg-badge-high"),
+    "BANK_ONLY": ("有银无账", "lg-badge-medium"),
+}
 
 st.set_page_config(
     page_title="LedgerGuard 账本守卫 · 财务审计工作台",
@@ -172,16 +189,471 @@ def _dirty_records_to_csv_bytes(dirty_records: list[dict[str, Any]]) -> bytes:
     return buf.getvalue().encode("utf-8-sig")
 
 
-def _format_ref_texts(vouchers: list[str], rows: list[int]) -> tuple[str, str]:
-    v_txt = "、".join(vouchers) if vouchers else "—"
-    r_txt = "、".join(f"第{r}行" for r in rows) if rows else "—"
-    return v_txt, r_txt
+def _format_human_ts(raw_ts: str) -> str:
+    text = str(raw_ts or "").strip()
+    if "T" in text:
+        date_part, rest = text.split("T", 1)
+        time_part = rest.split("+", 1)[0].split("Z", 1)[0][:5]
+        return f"{date_part} {time_part}" if time_part else date_part
+    return text
+
+
+def _render_guardrail_banner(verification: dict[str, Any] | None) -> None:
+    if not isinstance(verification, dict):
+        return
+    v_status = str(verification.get("status", "PASSED"))
+    v_cnt = int(verification.get("checked_vouchers_count", 0))
+    r_cnt = int(verification.get("checked_rows_count", 0))
+    a_cnt = int(verification.get("checked_amounts_count", 0))
+    stats_txt = f"已核对 {v_cnt} 个凭证号 · {r_cnt} 个行号 · {a_cnt} 处金额"
+
+    if v_status == "PASSED":
+        st.markdown(
+            f'<div style="margin-bottom:0.75rem;padding:0.65rem 0.9rem;border-radius:8px;'
+            f'background:#ECFDF5;border:1px solid #A7F3D0;color:#059669;font-size:0.84rem;font-weight:600;">'
+            f'确定性事实核验通过 &nbsp;·&nbsp; <span style="font-weight:500;">{html.escape(stats_txt)}，零幻觉</span></div>',
+            unsafe_allow_html=True,
+        )
+    elif v_status == "CORRECTED":
+        st.markdown(
+            f'<div style="margin-bottom:0.55rem;padding:0.65rem 0.9rem;border-radius:8px;'
+            f'background:#FFFBEB;border:1px solid #FDE68A;color:#D97706;font-size:0.84rem;font-weight:600;">'
+            f'护栏已拦截初稿幻觉并自动纠偏通过 &nbsp;·&nbsp; <span style="font-weight:500;">{html.escape(stats_txt)}</span></div>',
+            unsafe_allow_html=True,
+        )
+        init_issues = verification.get("initial_issues") or []
+        if init_issues:
+            with st.expander(f"查看初稿被拦截的 {len(init_issues)} 项幻觉详情", expanded=False):
+                for iss in init_issues:
+                    st.markdown(f"- {html.escape(str(iss))}")
+    elif v_status == "FLAGGED":
+        cur_issues = verification.get("issues") or []
+        items_html = "".join(f"<li>{html.escape(str(iss))}</li>" for iss in cur_issues)
+        st.markdown(
+            f'<div style="margin-bottom:0.75rem;padding:0.75rem 0.95rem;border-radius:8px;'
+            f'background:#FFF1F2;border:1px solid #FECDD3;color:#E11D48;font-size:0.84rem;">'
+            f'<div style="font-weight:700;margin-bottom:0.35rem;">发现未在账本中核实的表述，请人工复核</div>'
+            f'<ul style="margin:0;padding-left:1.2rem;line-height:1.55;">{items_html}</ul></div>',
+            unsafe_allow_html=True,
+        )
+
+
+@st.dialog("LedgerGuard v3.0 引擎精准度评测基准", width="large")
+def _show_benchmark_dialog() -> None:
+    if not BENCHMARK_SUMMARY_PATH.exists():
+        st.info("尚未找到离线评测报告文件 `benchmarks/reports/v34_full_summary.json`，请先运行 `python -m benchmarks.evaluate`。")
+        return
+    try:
+        data = json.loads(BENCHMARK_SUMMARY_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        st.error(f"读取评测报告失败：{exc}")
+        return
+
+    v20 = data.get("v20", {})
+    v33 = data.get("v33", {})
+    gr = data.get("v34_guardrail", {})
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        f20 = v20.get("overall_audit_metrics", {}).get("f1", 0.0) * 100
+        f33 = v33.get("overall_audit_metrics", {}).get("f1", 0.0) * 100
+        st.metric("单表审计 F1", f"{f33:.1f}%", f"+{f33 - f20:.1f}pp (vs v2.0 {f20:.1f}%)")
+    with c2:
+        r20 = v20.get("reconciliation_metrics", {}).get("f1", 0.0) * 100
+        r33 = v33.get("reconciliation_metrics", {}).get("f1", 0.0) * 100
+        st.metric("银企对账 F1", f"{r33:.1f}%", f"+{r33 - r20:.1f}pp (vs v2.0 {r20:.1f}%)")
+    with c3:
+        rate = gr.get("interception_rate", 0.0) * 100
+        st.metric("AI 幻觉拦截率", f"{rate:.0f}%", f"{gr.get('adversarial_blocked', 0)}/{gr.get('adversarial_total', 0)} 对抗样本")
+
+    rows = [
+        ("单表审计总体（凭证级）", v20.get("overall_audit_metrics", {}), v33.get("overall_audit_metrics", {})),
+        ("规则 1：重复报销", v20.get("rule_metrics", {}).get("duplicate_claims", {}), v33.get("rule_metrics", {}).get("duplicate_claims", {})),
+        ("规则 2：同日/跨日拆单", v20.get("rule_metrics", {}).get("split_approvals", {}), v33.get("rule_metrics", {}).get("split_approvals", {})),
+        ("规则 3：异常尖峰（log_iqr）", v20.get("rule_metrics", {}).get("amount_outliers", {}), v33.get("rule_metrics", {}).get("amount_outliers", {})),
+        ("银企对账差异检测", v20.get("reconciliation_metrics", {}), v33.get("reconciliation_metrics", {})),
+    ]
+    tbl = [
+        {
+            "评测维度": label,
+            "v2.0 Precision": f"{m20.get('precision', 0)*100:.1f}%",
+            "v3.x Precision": f"{m33.get('precision', 0)*100:.1f}%",
+            "v2.0 Recall": f"{m20.get('recall', 0)*100:.1f}%",
+            "v3.x Recall": f"{m33.get('recall', 0)*100:.1f}%",
+            "v2.0 F1": f"{m20.get('f1', 0)*100:.1f}%",
+            "v3.x F1": f"{m33.get('f1', 0)*100:.1f}%",
+        }
+        for label, m20, m33 in rows
+    ]
+    st.dataframe(pd.DataFrame(tbl), width="stretch", hide_index=True)
+    st.caption(
+        f"评测集：seed={v33.get('seed', 42)} · 报销 {v33.get('dataset_stats', {}).get('total_expenses', 0)} 笔 · "
+        f"银行 {v33.get('dataset_stats', {}).get('total_bank_txs', 0)} 笔 · "
+        f"AI 护栏误杀 {gr.get('benign_false_blocks', 0)}/{gr.get('benign_total', 0)}（耗时 {gr.get('elapsed_ms', 0)} ms）"
+    )
+
+
+@st.dialog("专项内部审计报告预览", width="large")
+def _show_ai_report_dialog(report: dict[str, Any], batch_id: int) -> None:
+    model_name = str(report.get("model", "unknown"))
+    gen_time = _format_human_ts(str(report.get("generated_at", "")))
+    source_file = str(report.get("source_file", f"batch_{batch_id}.csv"))
+    verification = report.get("verification")
+    with st.container(border=True):
+        st.markdown(
+            render_memo_header(
+                batch_id=batch_id,
+                source_file=source_file,
+                model_name=model_name,
+                human_ts=gen_time,
+                verification=verification,
+            ),
+            unsafe_allow_html=True,
+        )
+        _render_guardrail_issues_only(verification)
+        st.markdown(str(report.get("report_markdown", "")))
+        st.markdown(
+            '<div class="lg-memo-footer">附件：右侧确定性溯源证据清单 · 标准四页签 Excel 审计底稿</div>',
+            unsafe_allow_html=True,
+        )
+    st.download_button(
+        label="下载报告 (.md) ↑",
+        data=str(report.get("report_markdown", "")).encode("utf-8"),
+        file_name=f"ledgerguard_report_batch_{batch_id}.md",
+        mime="text/markdown",
+    )
+
+
+def _render_guardrail_issues_only(verification: dict[str, Any] | None) -> None:
+    """紧贴公文页眉下方展示轻巧折叠的拦截明细（PASSED 时不占位）。"""
+    if not isinstance(verification, dict):
+        return
+    v_status = str(verification.get("status", "PASSED"))
+    if v_status == "CORRECTED":
+        init_issues = verification.get("initial_issues") or []
+        if init_issues:
+            with st.expander(f"查看初稿被拦截并已纠偏的 {len(init_issues)} 项表述", expanded=False):
+                for iss in init_issues:
+                    st.markdown(f"- {html.escape(str(iss))}")
+    elif v_status == "FLAGGED":
+        cur_issues = verification.get("issues") or []
+        if cur_issues:
+            with st.expander(f"查看需人工复核的 {len(cur_issues)} 项未核实表述", expanded=True):
+                for iss in cur_issues:
+                    st.markdown(f"- {html.escape(str(iss))}")
+
+
+@st.fragment
+def _render_investigation_workbench(
+    client: LedgerGuardAPIClient,
+    batch_id: int,
+    backend_online: bool,
+    source_mode: str,
+    selected_depts: list[str],
+    all_depts: list[str],
+) -> None:
+    """Tab 2 邮箱式左右分屏 360° 原地核查工作台（局部刷新，绝不跳回顶部）。"""
+    alerts_now: list[dict[str, Any]] = st.session_state["alerts"]
+    expenses_now: list[dict[str, Any]] = st.session_state["expenses"]
+    recon_now: dict[str, Any] | None = st.session_state["reconciliation"]
+    dirty_now: list[dict[str, Any]] = st.session_state["dirty_records"]
+
+    metrics_local = calculate_risk_exposure(
+        expenses=expenses_now,
+        alerts=alerts_now,
+        selected_departments=selected_depts if all_depts else None,
+    )
+    rel_alerts = metrics_local["relevant_alerts"]
+    queue_all = build_voucher_investigation_queue(
+        expenses=expenses_now,
+        alerts=rel_alerts,
+        reconciliation=recon_now,
+    )
+
+    # 顶部复核进度条
+    total_al = len(rel_alerts)
+    confirmed_cnt = sum(1 for a in rel_alerts if a.get("review_status") == "CONFIRMED")
+    false_pos_cnt = sum(1 for a in rel_alerts if a.get("review_status") == "FALSE_POSITIVE")
+    pending_cnt = total_al - confirmed_cnt - false_pos_cnt
+    reviewed_cnt = confirmed_cnt + false_pos_cnt
+    ratio = (reviewed_cnt / total_al) if total_al > 0 else 1.0
+
+    st.markdown(
+        f'<div class="lg-widget-head" style="margin-top:0.25rem;margin-bottom:0.2rem;">'
+        f'<span class="lg-widget-title">审计复核进度</span>'
+        f'<span class="lg-widget-sub">已复核 {reviewed_cnt} / {total_al} 项 ｜ '
+        f'确认异常 {confirmed_cnt} ｜ 已核实误报 {false_pos_cnt} ｜ 待核查 {pending_cnt}</span></div>',
+        unsafe_allow_html=True,
+    )
+    st.progress(ratio)
+
+    # 紧凑筛选栏（st.pills 快捷胶囊 + 规则筛选 + 关键词搜索）
+    p_col, r_col, k_col = st.columns([1.8, 1.0, 1.2], gap="medium")
+    with p_col:
+        pill_choice = st.pills(
+            "快捷状态筛选",
+            options=["全部", "待核查", "极危", "确认异常", "已核实误报"],
+            default="全部",
+            label_visibility="collapsed",
+            key="inv_status_pill",
+        )
+    rule_options = ["全部规则"] + sorted(
+        {get_rule_meta(str(a.get("rule_name", "")))[0] for a in rel_alerts}
+    )
+    with r_col:
+        sel_rule = st.selectbox(
+            "规则筛选",
+            options=rule_options,
+            label_visibility="collapsed",
+            key="inv_rule_filter",
+        )
+    with k_col:
+        kw = st.text_input(
+            "搜索凭证",
+            placeholder="搜索凭证号 / 供应商 / 摘要",
+            label_visibility="collapsed",
+            key="inv_kw_filter",
+        ).strip()
+
+    filtered_queue: list[dict[str, Any]] = []
+    for item in queue_all:
+        if pill_choice == "待核查" and item["review_status"] != "PENDING":
+            continue
+        if pill_choice == "极危" and item["risk_level"] != "CRITICAL":
+            continue
+        if pill_choice == "确认异常" and item["review_status"] != "CONFIRMED":
+            continue
+        if pill_choice == "已核实误报" and item["review_status"] != "FALSE_POSITIVE":
+            continue
+        if sel_rule != "全部规则" and sel_rule not in item["rule_labels"]:
+            continue
+        if kw:
+            hay = f"{item['voucher_id']} {item['vendor']} {item['department']} {item['note']}".lower()
+            if kw.lower() not in hay:
+                continue
+        filtered_queue.append(item)
+
+    if not filtered_queue:
+        st.success("当前筛选条件下没有涉险凭证。")
+    else:
+        left_col, right_col = st.columns([1.05, 1.35], gap="large")
+        with left_col:
+            st.caption(f"涉险凭证队列：{len(filtered_queue)} 张（按 0–100 综合风险分降序）")
+            q_rows = [
+                {
+                    "风险分": item["risk_score"],
+                    "等级": item["risk_level_label"],
+                    "凭证号": item["voucher_id"],
+                    "金额": f"¥{item['amount']:,.2f}",
+                    "规则数": item["rule_count"],
+                    "复核状态": REVIEW_STATUS_LABELS.get(item["review_status"], "待核查"),
+                }
+                for item in filtered_queue
+            ]
+            event = st.dataframe(
+                pd.DataFrame(q_rows),
+                width="stretch",
+                hide_index=True,
+                height=540,
+                on_select="rerun",
+                selection_mode="single-row",
+                key="inv_queue_table",
+                column_config={
+                    "风险分": st.column_config.NumberColumn("风险分", format="%d 分", width="small"),
+                    "规则数": st.column_config.NumberColumn("规则数", format="%d", width="small"),
+                },
+            )
+            sel_rows = event.selection.rows if event and getattr(event, "selection", None) else []
+            selected_idx = sel_rows[0] if (sel_rows and sel_rows[0] < len(filtered_queue)) else 0
+            current = filtered_queue[selected_idx]
+
+        with right_col:
+            with st.container(border=True):
+                # 1. 凭证头信息
+                lvl = current["risk_level"]
+                lvl_cls = "lg-badge-high" if lvl == "CRITICAL" else ("lg-badge-medium" if lvl == "HIGH" else "lg-badge-denoised")
+                st.markdown(
+                    f'<div style="display:flex;justify-content:space-between;align-items:baseline;gap:0.75rem;flex-wrap:wrap;margin-bottom:0.35rem;">'
+                    f'<div style="display:flex;align-items:center;gap:0.55rem;">'
+                    f'<span style="font-size:1.3rem;font-weight:800;color:#0F172A;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;">'
+                    f'{html.escape(current["voucher_id"])}</span>'
+                    f'<span class="lg-badge {lvl_cls}">{current["risk_score"]}分 · {html.escape(current["risk_level_label"])}</span>'
+                    f"</div>"
+                    f'<span style="font-size:1.3rem;font-weight:800;color:#0F172A;font-variant-numeric:tabular-nums;">¥{current["amount"]:,.2f}</span>'
+                    f"</div>"
+                    f'<div style="font-size:0.82rem;color:#64748B;margin-bottom:0.65rem;">'
+                    f'{html.escape(current["expense_date"])} · {html.escape(current["department"])} · '
+                    f'{html.escape(current["category"])} · {html.escape(current["vendor"])} · 第 {html.escape(str(current["row_number"]))} 行'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+                if current["note"]:
+                    st.caption(f"摘要备注：{current['note']}")
+
+                st.divider()
+
+                # 2. 白盒算法证据区
+                st.markdown("**白盒算法证据**")
+                if current["explain_tags"]:
+                    pills_html = "".join(
+                        f'<span class="lg-explain-pill">{html.escape(tag)}</span>'
+                        for tag in current["explain_tags"]
+                    )
+                    st.markdown(f'<div style="margin-bottom:0.45rem;">{pills_html}</div>', unsafe_allow_html=True)
+
+                for al in current["alerts"]:
+                    r_label, r_sev = get_rule_meta(str(al.get("rule_name", "")))
+                    r_col_hex = "#E11D48" if r_sev == "high" else "#D97706"
+                    rev_lbl = REVIEW_STATUS_LABELS.get(str(al.get("review_status") or "PENDING"), "待核查")
+                    rev_ts = _format_human_ts(str(al.get("reviewed_at") or ""))
+                    rev_extra = f" · {html.escape(str(al.get('reviewer') or ''))}" if al.get("reviewer") else ""
+                    rev_ts_txt = f" · {html.escape(rev_ts)}" if rev_ts else ""
+                    st.markdown(
+                        f'<div style="padding:0.5rem 0;border-bottom:1px solid #F1F5F9;">'
+                        f'<div style="font-size:0.86rem;color:#0F172A;font-weight:700;">'
+                        f'{html.escape(r_label)} <span style="color:{r_col_hex};font-weight:600;font-size:0.78rem;">· {html.escape(rev_lbl)}{rev_extra}{rev_ts_txt}</span></div>'
+                        f'<div style="font-size:0.84rem;color:#334155;margin-top:0.15rem;">{html.escape(str(al.get("summary", "")))}</div>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+
+                with st.expander("查看原始结构化证据 JSON", expanded=False):
+                    st.json([a.get("details", {}) for a in current["alerts"]])
+
+                # 3. 银企对账联动状态卡
+                st.markdown("<div style='height:0.35rem;'></div>", unsafe_allow_html=True)
+                st.markdown("**银企对账联动**")
+                recon_item = current.get("recon_item")
+                if recon_now is None:
+                    st.caption("尚未执行银企对账，可前往「银企对账」页签交叉印证。")
+                elif recon_item is None:
+                    st.caption("该凭证暂未出现在当前批次的银企对账结果中。")
+                else:
+                    rc_code = str(recon_item.get("match_status", ""))
+                    rc_label, rc_cls = RECON_STATUS_META.get(rc_code, (rc_code, "lg-badge-denoised"))
+                    btx = html.escape(str(recon_item.get("bank_tx_id") or "—"))
+                    note = html.escape(str(recon_item.get("match_note") or ""))
+                    st.markdown(
+                        f'<div style="padding:0.55rem 0.75rem;border-radius:8px;background:#FAFBFD;border:1px solid #E5E7EB;font-size:0.82rem;">'
+                        f'<span class="lg-badge {rc_cls}">{html.escape(rc_label)}</span> '
+                        f'<span style="color:#475569;margin-left:0.4rem;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;">银行流水：{btx}</span>'
+                        f'<div style="color:#475569;margin-top:0.25rem;">{note}</div>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+
+                st.divider()
+
+                # 4. 底栏原地复核处置区
+                st.markdown("**原地复核处置**")
+                v_alerts = current["alerts"]
+                vid_key = current["voucher_id"]
+                target_alert = v_alerts[0]
+                apply_all = False
+
+                if len(v_alerts) > 1:
+                    al_labels = [
+                        f"#{a.get('id')} {get_rule_meta(str(a.get('rule_name', '')))[0]}"
+                        for a in v_alerts
+                    ]
+                    sel_al_idx = st.selectbox(
+                        "选择要复核的告警",
+                        options=range(len(v_alerts)),
+                        format_func=lambda i: al_labels[i],
+                        key=f"inv_target_al_{vid_key}",
+                    )
+                    target_alert = v_alerts[sel_al_idx]
+                    apply_all = st.checkbox(
+                        f"同步应用到该凭证全部 {len(v_alerts)} 条告警",
+                        value=True,
+                        key=f"inv_apply_all_{vid_key}",
+                    )
+
+                cur_st = str(target_alert.get("review_status") or "PENDING")
+                st_choices = ["确认异常", "已核实误报", "待核查"]
+                default_idx = st_choices.index(REVIEW_STATUS_LABELS.get(cur_st, "待核查"))
+
+                with st.form(key=f"inv_review_form_{vid_key}_{target_alert.get('id')}"):
+                    fc1, fc2 = st.columns([1, 1])
+                    with fc1:
+                        new_lbl = st.selectbox("处置结论", options=st_choices, index=default_idx)
+                    with fc2:
+                        new_reviewer = st.text_input(
+                            "复核人",
+                            value=str(target_alert.get("reviewer") or ""),
+                            placeholder="例如：王审计",
+                        )
+                    new_comment = st.text_input(
+                        "核查说明",
+                        value=str(target_alert.get("review_comment") or ""),
+                        placeholder="例如：已核对原始发票与审批记录",
+                    )
+                    saved_btn = st.form_submit_button(
+                        "保存复核",
+                        type="primary",
+                        disabled=not backend_online,
+                    )
+                    if saved_btn:
+                        targets = v_alerts if apply_all else [target_alert]
+                        new_code = LABEL_TO_REVIEW_STATUS[new_lbl]
+                        updated_map: dict[int, dict[str, Any]] = {}
+                        try:
+                            for t_al in targets:
+                                t_id = int(t_al["id"])
+                                updated_map[t_id] = client.update_alert_review(
+                                    alert_id=t_id,
+                                    review_status=new_code,
+                                    reviewer=new_reviewer.strip(),
+                                    review_comment=new_comment.strip(),
+                                )
+                            st.session_state["alerts"] = [
+                                updated_map.get(int(a.get("id", -1)), a)
+                                for a in st.session_state["alerts"]
+                            ]
+                            st.session_state["workpaper_bytes"] = None
+                            st.toast("复核结果已保存")
+                            st.rerun(scope="fragment")
+                        except APIClientError as exc:
+                            st.error(exc.message)
+
+    # 底部保留干净的脏数据隔离区
+    st.divider()
+    d_head, d_btn = st.columns([3.2, 1.1])
+    with d_head:
+        st.markdown(
+            f'<div class="lg-widget-title">隔离的脏数据明细（{len(dirty_now)} 条）</div>',
+            unsafe_allow_html=True,
+        )
+    if source_mode == "history":
+        st.info("当前为历史批次追溯模式，不包含本次上传瞬间的脏数据明细。")
+    elif not dirty_now:
+        st.success("本批次所有记录均通过数据体检，无脏数据被隔离。")
+    else:
+        with d_btn:
+            st.download_button(
+                label="导出脏数据 CSV ↑",
+                data=_dirty_records_to_csv_bytes(dirty_now),
+                file_name=f"dirty_records_batch_{batch_id}.csv",
+                mime="text/csv",
+                width="stretch",
+            )
+        dirty_df = pd.DataFrame(
+            [
+                {
+                    "原始行号": item.get("row_number"),
+                    "凭证号": item.get("voucher_id"),
+                    "拦截原因": "；".join(str(r) for r in item.get("reasons", [])),
+                }
+                for item in dirty_now
+            ]
+        )
+        st.dataframe(dirty_df, width="stretch", hide_index=True)
 
 
 _init_session_state()
 
 # ==============================================================================
-# 左侧控制栏（严禁重复页面导航！专职：1.数据接入 2.规则参数 3.部门筛选）
+# 左侧控制栏（编号清晰连续：1.数据接入 2.审计规则与重要性参数 3.部门筛选）
 # ==============================================================================
 with st.sidebar:
     st.markdown(
@@ -190,7 +662,7 @@ with st.sidebar:
             <span class="lg-brand-mark">LG</span>
             <div>
                 <div class="lg-brand-name">LedgerGuard</div>
-                <div class="lg-brand-sub">财务审计风控工作台 · v3.4</div>
+                <div class="lg-brand-sub">财务审计风控工作台 · v3.5</div>
             </div>
         </div>
         """,
@@ -222,7 +694,6 @@ with st.sidebar:
         st.caption("请先启动：`uvicorn src.api:app --reload`")
         backend_online = False
 
-    # 1. 数据接入区
     st.divider()
     st.markdown("**1. 数据接入**")
     uploaded_file = st.file_uploader(
@@ -231,8 +702,8 @@ with st.sidebar:
         label_visibility="collapsed",
     )
 
-    # 2. 审计规则与重要性参数区（默认折叠，保持左侧栏极致清爽）
-    with st.expander("审计规则与重要性参数", expanded=False):
+    st.markdown("**2. 审计规则与重要性参数**")
+    with st.expander("展开调节规则口径", expanded=False):
         split_window_days = st.slider(
             "拆单滑动窗口（天）",
             min_value=1,
@@ -268,7 +739,7 @@ with st.sidebar:
         and st.session_state["last_file_bytes"] is not None
     )
 
-    if st.button("开始审计排查", type="primary", use_container_width=True, disabled=not backend_online):
+    if st.button("开始审计排查", type="primary", width="stretch", disabled=not backend_online):
         if uploaded_file is None:
             st.warning("请先上传 `.csv` 文件，或点击下方「一键体验演示账单」。")
         else:
@@ -278,7 +749,7 @@ with st.sidebar:
             except APIClientError as exc:
                 st.error(exc.message)
 
-    if st.button("一键体验演示账单", type="secondary", use_container_width=True, disabled=not backend_online):
+    if st.button("一键体验演示账单", type="secondary", width="stretch", disabled=not backend_online):
         try:
             demo_name, demo_bytes = get_demo_csv_bytes()
             with st.spinner("正在按当前参数排查演示账单..."):
@@ -287,8 +758,7 @@ with st.sidebar:
             st.error(exc.message)
 
     if params_dirty:
-        st.info("参数已调整，点击下方或右上角「按新参数重跑」生效。")
-        if st.button("按新参数重跑当前账单", type="primary", use_container_width=True, disabled=not backend_online):
+        if st.button("按新参数重跑当前账单", type="primary", width="stretch", disabled=not backend_online):
             try:
                 with st.spinner("正在按新参数重跑审计..."):
                     _run_audit_upload(
@@ -302,7 +772,7 @@ with st.sidebar:
 
     with st.expander("加载历史批次（batch_id）", expanded=False):
         history_batch_id = st.number_input("批次号", min_value=1, step=1, value=1)
-        if st.button("加载历史批次", type="secondary", use_container_width=True, disabled=not backend_online):
+        if st.button("加载历史批次", type="secondary", width="stretch", disabled=not backend_online):
             try:
                 with st.spinner(f"正在查询批次 #{int(history_batch_id)}..."):
                     summary_res = client.get_batch_summary(int(history_batch_id))
@@ -312,7 +782,6 @@ with st.sidebar:
             except APIClientError as exc:
                 st.error(exc.message)
 
-    # 3. 部门筛选器
     all_depts = [
         str(d.get("department", ""))
         for d in st.session_state["departments"]
@@ -330,7 +799,7 @@ with st.sidebar:
         )
 
 # ==============================================================================
-# 主工作区（顶部 Tab 作为唯一视图导航）
+# 主工作区
 # ==============================================================================
 if st.session_state["batch_id"] is None:
     st.markdown(render_empty_state(), unsafe_allow_html=True)
@@ -340,7 +809,6 @@ batch_id: int = st.session_state["batch_id"]
 source_mode: str = st.session_state["source_mode"] or "upload"
 meta: dict[str, Any] = st.session_state["upload_meta"]
 alerts_all: list[dict[str, Any]] = st.session_state["alerts"]
-dirty_records: list[dict[str, Any]] = st.session_state["dirty_records"]
 expenses_all: list[dict[str, Any]] = st.session_state["expenses"]
 
 if not expenses_all and backend_online:
@@ -358,47 +826,58 @@ metrics = calculate_risk_exposure(
 dept_breakdown: list[dict[str, Any]] = metrics["department_breakdown"]
 relevant_alerts: list[dict[str, Any]] = metrics["relevant_alerts"]
 flagged_rules_by_key: dict[str, list[tuple[str, str, str]]] = metrics["flagged_rules_by_key"]
-top_risks: list[dict[str, Any]] = metrics["top_priority_risks"]
+investigation_queue = build_voucher_investigation_queue(
+    expenses=expenses_all,
+    alerts=relevant_alerts,
+    reconciliation=st.session_state["reconciliation"],
+)
 
 total_rows = meta.get("total_rows")
 clean_rows = int(meta.get("clean_rows") or len(expenses_all))
 dirty_rows = meta.get("dirty_rows")
 clean_rate = (clean_rows / total_rows * 100.0) if (total_rows and total_rows > 0) else None
 
-# 主区页头（干干净净只留主标题与高频操作：导出底稿 + AI 简报/重跑）
-head_left, head_wp, head_right = st.columns([2.5, 1.25, 1.25], gap="small")
+# 参数变更未重跑时在主区顶部显示清爽琥珀色提示条
+if params_dirty:
+    st.warning("参数已变更，点击右侧按钮按新口径重跑。")
+
+# 主区页头：标题 + 精度基准弹窗 + 懒加载导出底稿 popover + 主操作按钮
+head_left, head_bench, head_wp, head_right = st.columns([2.2, 1.05, 0.95, 1.15], gap="small")
 with head_left:
     st.markdown(
-        f'<div class="lg-page-title" style="margin-bottom:0.4rem;">审计工作台 · 批次 #{batch_id}</div>',
+        f'<div class="lg-page-title" style="margin-bottom:0.3rem;">审计工作台 · 批次 #{batch_id}</div>',
         unsafe_allow_html=True,
     )
+with head_bench:
+    if st.button("精度基准 · F1 98.3%", type="secondary", width="stretch", key="top_benchmark_btn"):
+        _show_benchmark_dialog()
 with head_wp:
-    if backend_online and st.session_state["workpaper_bytes"] is None:
-        try:
-            st.session_state["workpaper_bytes"] = client.download_batch_workpaper(batch_id)
-        except APIClientError:
-            st.session_state["workpaper_bytes"] = None
-    wp_bytes: bytes | None = st.session_state["workpaper_bytes"]
-    if wp_bytes is not None:
-        st.download_button(
-            label="导出 Excel 底稿 (.xlsx)",
-            data=wp_bytes,
-            file_name=f"ledger_guard_batch_{batch_id}_workpaper.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
-            key="top_dl_workpaper",
-        )
-    else:
-        st.button(
-            "导出 Excel 底稿 (.xlsx)",
-            type="secondary",
-            use_container_width=True,
-            disabled=True,
-            key="top_dl_workpaper_disabled",
-        )
+    with st.popover("导出审计底稿", width="stretch"):
+        st.caption("按需生成包含汇总、复核、对账差异与部门表的 4 页签 Excel 底稿。")
+        if st.button(
+            "生成 4 页签 Excel 底稿 (.xlsx)",
+            type="primary",
+            width="stretch",
+            disabled=not backend_online,
+            key="popover_gen_wp",
+        ):
+            try:
+                with st.spinner("正在后端内存生成 Excel 底稿..."):
+                    st.session_state["workpaper_bytes"] = client.download_batch_workpaper(batch_id)
+            except APIClientError as exc:
+                st.error(exc.message)
+        if st.session_state["workpaper_bytes"] is not None:
+            st.download_button(
+                label="立即下载 .xlsx 文件 ↑",
+                data=st.session_state["workpaper_bytes"],
+                file_name=f"ledger_guard_batch_{batch_id}_workpaper.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                width="stretch",
+                key="popover_dl_wp",
+            )
 with head_right:
     if params_dirty:
-        if st.button("按新参数重跑审计", type="primary", use_container_width=True, key="top_rerun"):
+        if st.button("按新参数重跑审计", type="primary", width="stretch", key="top_rerun"):
             try:
                 with st.spinner("正在按新参数重跑审计..."):
                     _run_audit_upload(
@@ -411,22 +890,23 @@ with head_right:
             except APIClientError as exc:
                 st.error(exc.message)
     else:
-        if st.button("生成 AI 风险简报", type="primary", use_container_width=True, key="top_gen_ai"):
+        if st.button("生成 AI 风险简报", type="primary", width="stretch", key="top_gen_ai"):
             try:
-                with st.spinner("正在调用大模型生成可溯源简报..."):
-                    st.session_state["ai_report"] = client.generate_batch_report(batch_id)
-                st.success("简报已生成，请切换至「AI 风险简报」页签查看。")
+                with st.spinner("正在调用大模型并执行确定性护栏核验..."):
+                    report_res = client.generate_batch_report(batch_id)
+                    st.session_state["ai_report"] = report_res
+                _show_ai_report_dialog(report_res, batch_id)
             except APIClientError as exc:
                 st.warning(exc.message)
 
-# 顶部 4 项无框极简指标（去边框、去彩点、去冗余小字）
+# 顶部 4 项无框极简 KPI（恢复精准单行副指标）
 k1, k2, k3, k4 = st.columns(4, gap="medium")
 with k1:
     st.markdown(
         render_kpi_card(
             "合法报销总额",
             f"¥{metrics['total_amount']:,.2f}",
-            "",
+            f"共 {clean_rows} 笔 · {len(dept_breakdown)} 个部门",
             accent_color="#1A56FF",
         ),
         unsafe_allow_html=True,
@@ -438,7 +918,7 @@ with k2:
         render_kpi_card(
             "涉险金额（去重）",
             f"¥{metrics['risk_amount']:,.2f}",
-            "",
+            f"占合法总额 {metrics['risk_ratio']}% · 涉险 {metrics['flagged_voucher_count']} 张凭证",
             accent_color=exp_color,
             value_color=exp_color if metrics["risk_amount"] > 0 else "#0F172A",
         ),
@@ -450,7 +930,7 @@ with k3:
         render_kpi_card(
             "命中风险告警",
             f"{len(relevant_alerts)} 项",
-            "",
+            f"高危 {metrics['high_alert_count']} 项 · 中危 {metrics['medium_alert_count']} 项",
             accent_color=alert_color,
             value_color=alert_color if relevant_alerts else "#059669",
         ),
@@ -458,130 +938,114 @@ with k3:
     )
 with k4:
     d_val = f"{dirty_rows} 条" if (dirty_rows is not None and clean_rate is not None) else "—"
+    d_sub = f"数据洁净率 {clean_rate:.1f}%" if clean_rate is not None else "历史追溯模式"
     d_col = "#059669" if dirty_rows == 0 else ("#D97706" if dirty_rows else "#64748B")
     st.markdown(
-        render_kpi_card("脏数据隔离", d_val, "", accent_color=d_col, show_divider=False),
+        render_kpi_card("脏数据隔离", d_val, d_sub, accent_color=d_col, show_divider=False),
         unsafe_allow_html=True,
     )
 
 st.markdown('<div class="lg-panel-spacer"></div>', unsafe_allow_html=True)
 
-# 唯一视图导航：5 个清晰标签页
 tab_overview, tab_drilldown, tab_raw, tab_ai, tab_recon = st.tabs(
     ["分析总览", "风险明细与脏数据", "原始流水核查", "AI 风险简报", "银企对账"]
 )
 
 # ==============================================================================
-# Tab 1: 分析总览（每行最多 2 栏，大留白、强焦点）
+# Tab 1: 分析总览
 # ==============================================================================
 with tab_overview:
-    st.markdown("<div style='height:0.6rem;'></div>", unsafe_allow_html=True)
-
-    # 第一视觉焦点（2 宽栏）：部门合规 vs 涉险柱图 + 5 类规则命中分布
+    st.markdown("<div style='height:0.5rem;'></div>", unsafe_allow_html=True)
     row1_left, row1_right = st.columns([1.4, 1], gap="large")
     with row1_left:
         st.markdown(
-            """
-            <div class="lg-widget-head">
-                <span class="lg-widget-title">各部门合规 vs. 涉险金额</span>
-                <span class="lg-widget-sub"><span style="color:#1A56FF;">■</span> 合规 &nbsp;&nbsp;<span style="color:#E11D48;">■</span> 涉险（去重）</span>
-            </div>
-            """,
+            '<div class="lg-widget-head"><span class="lg-widget-title">各部门合规 vs. 涉险金额</span>'
+            '<span class="lg-widget-sub"><span style="color:#1A56FF;">■</span> 合规 &nbsp;&nbsp;<span style="color:#E11D48;">■</span> 涉险（去重）</span></div>',
             unsafe_allow_html=True,
         )
         st.plotly_chart(
             build_department_bar_chart(dept_breakdown),
-            use_container_width=True,
+            width="stretch",
             theme=None,
             config={"displayModeBar": False},
         )
-
     with row1_right:
         st.markdown(
-            f"""
-            <div class="lg-widget-head">
-                <span class="lg-widget-title">风险规则命中分布</span>
-                <span class="lg-widget-sub">共 {len(relevant_alerts)} 项</span>
-            </div>
-            """,
+            f'<div class="lg-widget-head"><span class="lg-widget-title">风险规则命中分布</span>'
+            f'<span class="lg-widget-sub">共 {len(relevant_alerts)} 项</span></div>',
             unsafe_allow_html=True,
         )
         st.plotly_chart(
             build_alert_rule_bar_chart(relevant_alerts),
-            use_container_width=True,
+            width="stretch",
             theme=None,
             config={"displayModeBar": False},
         )
 
     st.markdown('<div class="lg-panel-spacer"></div>', unsafe_allow_html=True)
 
-    # 第二视觉焦点（2 宽栏）：按日期时间走势图 + 高危待查优先队列 Top 3
     row2_left, row2_right = st.columns([1.4, 1], gap="large")
     with row2_left:
         st.markdown(
-            """
-            <div class="lg-widget-head">
-                <span class="lg-widget-title">按日期报销与涉险走势</span>
-                <span class="lg-widget-sub"><span style="color:#1A56FF;">—</span> 当日总额 &nbsp;&nbsp;<span style="color:#E11D48;">●</span> 涉险高点</span>
-            </div>
-            """,
+            '<div class="lg-widget-head"><span class="lg-widget-title">按日期报销与涉险走势</span>'
+            '<span class="lg-widget-sub"><span style="color:#1A56FF;">—</span> 当日总额 &nbsp;&nbsp;<span style="color:#E11D48;">●</span> 涉险高点</span></div>',
             unsafe_allow_html=True,
         )
         st.plotly_chart(
             build_daily_trend_chart(metrics["daily_trend"]),
-            use_container_width=True,
+            width="stretch",
             theme=None,
             config={"displayModeBar": False},
         )
-
     with row2_right:
         st.markdown(
-            '<div class="lg-widget-head"><span class="lg-widget-title">高危待查优先队列 Top 3</span><span class="lg-widget-sub">按风险等级与金额</span></div>',
+            '<div class="lg-widget-head"><span class="lg-widget-title">高危待查优先队列 Top 3</span>'
+            '<span class="lg-widget-sub">按 0–100 综合风险分</span></div>',
             unsafe_allow_html=True,
         )
-        if not top_risks:
+        top_vouchers = investigation_queue[:3]
+        if not top_vouchers:
             st.success("当前批次无高危待查项。")
         else:
-            for item in top_risks:
-                v_txt, r_txt = _format_ref_texts(item["voucher_ids"], item["row_numbers"])
+            for item in top_vouchers:
+                sev_key = "high" if item["risk_level"] in ("CRITICAL", "HIGH") else "medium"
+                score_label = f"{item['risk_score']}分 · {item['risk_level_label']}"
+                rules_txt = " + ".join(item["rule_labels"])
                 st.markdown(
                     render_priority_risk_card(
-                        rule_label=item["rule_label"],
-                        severity=item["severity"],
+                        rule_label=rules_txt,
+                        severity=sev_key,
                         department=item["department"],
-                        vouchers_text=v_txt,
-                        rows_text=r_txt,
+                        vouchers_text=f"{item['voucher_id']}（{score_label}）",
+                        rows_text=f"第{item['row_number']}行",
                         amount_text=f"¥{item['amount']:,.2f}",
-                        summary=item["summary"],
+                        summary=item["alerts"][0].get("summary", "") if item["alerts"] else "",
                     ),
                     unsafe_allow_html=True,
                 )
 
     st.markdown('<div class="lg-panel-spacer"></div>', unsafe_allow_html=True)
-
-    # 底部全宽表：各部门费用与风险汇总（绝不挤压列宽）
     st.markdown(
-        '<div class="lg-widget-head"><span class="lg-widget-title">各部门费用与风险汇总</span><span class="lg-widget-sub">涉险金额按凭证去重核算</span></div>',
+        '<div class="lg-widget-head"><span class="lg-widget-title">各部门费用与风险汇总</span>'
+        '<span class="lg-widget-sub">涉险金额按凭证去重核算</span></div>',
         unsafe_allow_html=True,
     )
     if dept_breakdown:
         grand_total = float(metrics["total_amount"]) if metrics["total_amount"] > 0 else 0.0
-        table_rows = []
-        for d in dept_breakdown:
-            share = (float(d["total_amount"]) / grand_total * 100.0) if grand_total > 0 else 0.0
-            table_rows.append(
-                {
-                    "部门": d["department"],
-                    "合法笔数": d["expense_count"],
-                    "合法总额": f"¥{d['total_amount']:,.2f}",
-                    "涉险金额（去重）": f"¥{d['risk_amount']:,.2f}",
-                    "告警数": d["alert_count"],
-                    "总额占比": round(share, 1),
-                }
-            )
+        table_rows = [
+            {
+                "部门": d["department"],
+                "合法笔数": d["expense_count"],
+                "合法总额": f"¥{d['total_amount']:,.2f}",
+                "涉险金额（去重）": f"¥{d['risk_amount']:,.2f}",
+                "告警数": d["alert_count"],
+                "总额占比": round((float(d["total_amount"]) / grand_total * 100.0) if grand_total > 0 else 0.0, 1),
+            }
+            for d in dept_breakdown
+        ]
         st.dataframe(
             pd.DataFrame(table_rows),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             column_config={
                 "合法笔数": st.column_config.NumberColumn("合法笔数", format="%d 笔"),
@@ -593,183 +1057,20 @@ with tab_overview:
         st.info("当前筛选条件下暂无部门数据。")
 
 # ==============================================================================
-# Tab 2: 风险明细与脏数据（复核进度条 + 强溯源卡片 + 复核处置表单 + 脏数据导出）
+# Tab 2: 邮箱式左右分屏 360° 原地核查工作台（@st.fragment 不跳屏）
 # ==============================================================================
 with tab_drilldown:
-    expense_by_voucher = {str(e.get("voucher_id", "")): e for e in expenses_all if e.get("voucher_id")}
-
-    # 审计复核进度条
-    total_rel = len(relevant_alerts)
-    confirmed_cnt = sum(1 for a in relevant_alerts if a.get("review_status") == "CONFIRMED")
-    false_pos_cnt = sum(1 for a in relevant_alerts if a.get("review_status") == "FALSE_POSITIVE")
-    pending_cnt = total_rel - confirmed_cnt - false_pos_cnt
-    reviewed_cnt = confirmed_cnt + false_pos_cnt
-    review_ratio = (reviewed_cnt / total_rel) if total_rel > 0 else 1.0
-
-    st.markdown(
-        f'<div class="lg-widget-head" style="margin-top:0.35rem;margin-bottom:0.25rem;">'
-        f'<span class="lg-widget-title">审计复核进度</span>'
-        f'<span class="lg-widget-sub">已复核 {reviewed_cnt} / {total_rel} 项 ｜ '
-        f'确认异常 {confirmed_cnt} ｜ 已核实误报 {false_pos_cnt} ｜ 待核查 {pending_cnt}</span>'
-        f"</div>",
-        unsafe_allow_html=True,
+    _render_investigation_workbench(
+        client=client,
+        batch_id=batch_id,
+        backend_online=backend_online,
+        source_mode=source_mode,
+        selected_depts=selected_depts,
+        all_depts=all_depts,
     )
-    st.progress(review_ratio)
-
-    f1, f2, f3 = st.columns([1.0, 1.0, 1.4])
-    rule_options = ["全部规则"] + sorted(
-        {get_rule_meta(str(a.get("rule_name", "")))[0] for a in relevant_alerts}
-    )
-    review_status_label_map = {
-        "PENDING": "待核查",
-        "CONFIRMED": "确认异常",
-        "FALSE_POSITIVE": "已核实误报",
-    }
-    label_to_review_status = {v: k for k, v in review_status_label_map.items()}
-
-    with f1:
-        selected_rule_label = st.selectbox("按规则类型筛选", options=rule_options)
-    with f2:
-        selected_review_filter = st.selectbox(
-            "按复核状态筛选",
-            options=["全部状态", "待核查", "确认异常", "已核实误报"],
-            key="review_status_filter",
-        )
-    with f3:
-        keyword = st.text_input("按凭证号或摘要关键词搜索", placeholder="例如：V2026-0015、携程、无票").strip()
-
-    filtered_alerts = []
-    for alert in relevant_alerts:
-        rule_label, severity = get_rule_meta(str(alert.get("rule_name", "")))
-        if selected_rule_label != "全部规则" and rule_label != selected_rule_label:
-            continue
-        cur_rev_status = str(alert.get("review_status") or "PENDING")
-        cur_rev_label = review_status_label_map.get(cur_rev_status, "待核查")
-        if selected_review_filter != "全部状态" and cur_rev_label != selected_review_filter:
-            continue
-        vouchers = extract_alert_voucher_ids(alert)
-        rows = extract_alert_row_numbers(alert)
-        v_txt, r_txt = _format_ref_texts(vouchers, rows)
-        if keyword:
-            haystack = f"{alert.get('summary', '')} {v_txt} {alert.get('reviewer', '')} {alert.get('review_comment', '')}".lower()
-            if keyword.lower() not in haystack:
-                continue
-        amt = estimate_alert_amount(alert, expense_by_voucher)
-        filtered_alerts.append((alert, rule_label, severity, v_txt, r_txt, amt))
-
-    st.caption(f"匹配 {len(filtered_alerts)} 项 / 共 {len(relevant_alerts)} 项风险告警")
-    if not filtered_alerts:
-        st.success("当前筛选条件下没有命中风险告警。")
-    else:
-        for alert, rule_label, severity, v_txt, r_txt, amt in filtered_alerts:
-            alert_id = int(alert.get("id", 0))
-            cur_status = str(alert.get("review_status") or "PENDING")
-            cur_reviewer = str(alert.get("reviewer") or "")
-            cur_comment = str(alert.get("review_comment") or "")
-            cur_reviewed_at = str(alert.get("reviewed_at") or "")
-
-            st.markdown(
-                render_alert_card(
-                    rule_label=rule_label,
-                    severity=severity,
-                    summary=str(alert.get("summary", "")),
-                    vouchers_text=v_txt,
-                    rows_text=r_txt,
-                    amount_text=f"¥{amt:,.2f}" if amt > 0 else "",
-                    review_status=cur_status,
-                    reviewer=cur_reviewer,
-                    review_comment=cur_comment,
-                    reviewed_at=cur_reviewed_at,
-                ),
-                unsafe_allow_html=True,
-            )
-
-            col_rev_exp, col_json_exp = st.columns([1.4, 1.0])
-            with col_rev_exp:
-                with st.expander("复核处置", expanded=False):
-                    status_choices = ["待核查", "确认异常", "已核实误报"]
-                    default_idx = status_choices.index(review_status_label_map.get(cur_status, "待核查"))
-                    with st.form(key=f"review_form_{alert_id}"):
-                        rf_c1, rf_c2 = st.columns([1, 1])
-                        with rf_c1:
-                            new_status_label = st.selectbox(
-                                "处置结论",
-                                options=status_choices,
-                                index=default_idx,
-                                key=f"rev_status_{alert_id}",
-                            )
-                        with rf_c2:
-                            new_reviewer = st.text_input(
-                                "复核人",
-                                value=cur_reviewer,
-                                placeholder="例如：王审计",
-                                key=f"rev_person_{alert_id}",
-                            )
-                        new_comment = st.text_input(
-                            "核查说明",
-                            value=cur_comment,
-                            placeholder="例如：已核对原始发票与审批邮件，确认属实",
-                            key=f"rev_comment_{alert_id}",
-                        )
-                        submitted = st.form_submit_button(
-                            "保存复核",
-                            type="primary",
-                            disabled=not backend_online,
-                        )
-                        if submitted:
-                            try:
-                                updated_alert = client.update_alert_review(
-                                    alert_id=alert_id,
-                                    review_status=label_to_review_status[new_status_label],
-                                    reviewer=new_reviewer.strip(),
-                                    review_comment=new_comment.strip(),
-                                )
-                                st.session_state["alerts"] = [
-                                    updated_alert if int(a.get("id", -1)) == alert_id else a
-                                    for a in st.session_state["alerts"]
-                                ]
-                                st.session_state["workpaper_bytes"] = None
-                                st.rerun()
-                            except APIClientError as exc:
-                                st.error(exc.message)
-            with col_json_exp:
-                with st.expander("查看结构化告警明细", expanded=False):
-                    st.json(alert.get("details", {}))
-
-    st.divider()
-    d_head, d_btn = st.columns([3.2, 1.1])
-    with d_head:
-        st.markdown(
-            f'<div class="lg-widget-title">隔离的脏数据明细（{len(dirty_records)} 条）</div>',
-            unsafe_allow_html=True,
-        )
-    if source_mode == "history":
-        st.info("当前为历史批次追溯模式，不包含本次上传瞬间的脏数据明细。")
-    elif not dirty_records:
-        st.success("本批次所有记录均通过数据体检，无脏数据被隔离。")
-    else:
-        with d_btn:
-            st.download_button(
-                label="导出脏数据 CSV ↑",
-                data=_dirty_records_to_csv_bytes(dirty_records),
-                file_name=f"dirty_records_batch_{batch_id}.csv",
-                mime="text/csv",
-                use_container_width=True,
-            )
-        dirty_df = pd.DataFrame(
-            [
-                {
-                    "原始行号": item.get("row_number"),
-                    "凭证号": item.get("voucher_id"),
-                    "拦截原因": "；".join(str(r) for r in item.get("reasons", [])),
-                }
-                for item in dirty_records
-            ]
-        )
-        st.dataframe(dirty_df, use_container_width=True, hide_index=True)
 
 # ==============================================================================
-# Tab 3: 原始流水核查（统一语义色：绿=合规正常、红/琥珀=命中规则、灰=已降噪）
+# Tab 3: 原始流水核查
 # ==============================================================================
 with tab_raw:
     if not expenses_all:
@@ -859,7 +1160,7 @@ with tab_raw:
                     data=buf.getvalue().encode("utf-8-sig"),
                     file_name=f"expenses_batch_{batch_id}.csv",
                     mime="text/csv",
-                    use_container_width=True,
+                    width="stretch",
                 )
 
         st.caption(f"显示 {len(raw_rows)} 笔 / 共 {len(expenses_all)} 笔合法入库流水")
@@ -880,17 +1181,17 @@ with tab_raw:
                 return styles
 
             styled_df = df_raw.style.apply(_style_status_col, subset=["审计状态"])
-            st.dataframe(styled_df, use_container_width=True, hide_index=True, height=460)
+            st.dataframe(styled_df, width="stretch", hide_index=True, height=460)
         else:
             st.warning("当前筛选条件下没有匹配的原始流水。")
 
 # ==============================================================================
-# Tab 4: AI 风险简报（完整左右双栏核验台）
+# Tab 4: AI 风险简报（报告纸张容器完整包裹元数据 + 护栏 + 正文）
 # ==============================================================================
 with tab_ai:
     a1, a2 = st.columns([1.4, 3.6])
     with a1:
-        if st.button("一键生成可溯源 AI 风险简报", type="primary", use_container_width=True, key="tab_gen_ai"):
+        if st.button("一键生成可溯源 AI 风险简报", type="primary", width="stretch", key="tab_gen_ai"):
             try:
                 with st.spinner("正在汇总确定性证据并调用大模型撰写管理层简报..."):
                     st.session_state["ai_report"] = client.generate_batch_report(batch_id)
@@ -916,92 +1217,46 @@ with tab_ai:
             )
 
     if ai_report is None:
-        st.info("点击「一键生成可溯源 AI 风险简报」后，左栏展示管理层中文简报，右栏固定展示后端确定性提取的凭证号与行号证据核验卡片。")
+        st.info("点击「一键生成可溯源 AI 风险简报」后，左栏展示正式内部审计报告，右栏按规则分组展示确定性溯源证据清单。")
     else:
-        rep_left, rep_right = st.columns([1.45, 1])
+        rep_left, rep_right = st.columns([1.62, 1], gap="large")
         with rep_left:
-            model_name = html.escape(str(ai_report.get("model", "unknown")))
-            gen_time = html.escape(str(ai_report.get("generated_at", "")))
-            st.markdown(
-                f"""
-                <div class="lg-report-box">
-                    <div class="lg-report-meta">模型：{model_name} &nbsp;·&nbsp; 生成时间：{gen_time} &nbsp;·&nbsp; 批次 #{batch_id}</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
+            model_name = str(ai_report.get("model", "unknown"))
+            gen_time = _format_human_ts(str(ai_report.get("generated_at", "")))
+            source_file = str(ai_report.get("source_file", f"batch_{batch_id}.csv"))
             verification = ai_report.get("verification")
-            if isinstance(verification, dict):
-                v_status = str(verification.get("status", "PASSED"))
-                v_cnt = int(verification.get("checked_vouchers_count", 0))
-                r_cnt = int(verification.get("checked_rows_count", 0))
-                a_cnt = int(verification.get("checked_amounts_count", 0))
-                stats_txt = f"已核对 {v_cnt} 个凭证号 · {r_cnt} 个行号 · {a_cnt} 处金额"
-
-                if v_status == "PASSED":
-                    st.markdown(
-                        f'<div style="margin-bottom:0.75rem;padding:0.65rem 0.9rem;border-radius:8px;'
-                        f'background:#ECFDF5;border:1px solid #A7F3D0;color:#059669;font-size:0.84rem;font-weight:600;">'
-                        f'确定性事实核验通过 &nbsp;·&nbsp; <span style="font-weight:500;">{html.escape(stats_txt)}，零幻觉</span></div>',
-                        unsafe_allow_html=True,
-                    )
-                elif v_status == "CORRECTED":
-                    st.markdown(
-                        f'<div style="margin-bottom:0.55rem;padding:0.65rem 0.9rem;border-radius:8px;'
-                        f'background:#FFFBEB;border:1px solid #FDE68A;color:#D97706;font-size:0.84rem;font-weight:600;">'
-                        f'护栏已拦截初稿幻觉并自动纠偏通过 &nbsp;·&nbsp; <span style="font-weight:500;">{html.escape(stats_txt)}</span></div>',
-                        unsafe_allow_html=True,
-                    )
-                    init_issues = verification.get("initial_issues") or []
-                    if init_issues:
-                        with st.expander(f"查看初稿被拦截的 {len(init_issues)} 项幻觉详情", expanded=False):
-                            for iss in init_issues:
-                                st.markdown(f"- {html.escape(str(iss))}")
-                elif v_status == "FLAGGED":
-                    cur_issues = verification.get("issues") or []
-                    items_html = "".join(
-                        f"<li>{html.escape(str(iss))}</li>" for iss in cur_issues
-                    )
-                    st.markdown(
-                        f'<div style="margin-bottom:0.75rem;padding:0.75rem 0.95rem;border-radius:8px;'
-                        f'background:#FFF1F2;border:1px solid #FECDD3;color:#E11D48;font-size:0.84rem;">'
-                        f'<div style="font-weight:700;margin-bottom:0.35rem;">发现未在账本中核实的表述，请人工复核</div>'
-                        f'<ul style="margin:0;padding-left:1.2rem;line-height:1.55;">{items_html}</ul></div>',
-                        unsafe_allow_html=True,
-                    )
-
-            st.markdown(str(ai_report.get("report_markdown", "")))
+            with st.container(border=True):
+                st.markdown(
+                    render_memo_header(
+                        batch_id=batch_id,
+                        source_file=source_file,
+                        model_name=model_name,
+                        human_ts=gen_time,
+                        verification=verification,
+                    ),
+                    unsafe_allow_html=True,
+                )
+                _render_guardrail_issues_only(verification)
+                st.markdown(str(ai_report.get("report_markdown", "")))
+                st.markdown(
+                    '<div class="lg-memo-footer">附件：右侧确定性溯源证据清单 · 标准四页签 Excel 审计底稿</div>',
+                    unsafe_allow_html=True,
+                )
 
         with rep_right:
-            st.markdown('<div class="lg-widget-title" style="margin-bottom:0.5rem;">确定性溯源证据核验清单</div>', unsafe_allow_html=True)
+            st.markdown('<div class="lg-widget-title" style="margin-bottom:0.65rem;">确定性溯源证据核验清单</div>', unsafe_allow_html=True)
             evidence_refs = ai_report.get("evidence_refs", [])
             if not evidence_refs:
                 st.success("本批次无异常告警，证据清单为空。")
             else:
-                for ref in evidence_refs:
-                    rule_label, _ = get_rule_meta(str(ref.get("rule_name", "")))
-                    v_txt, r_txt = _format_ref_texts(
-                        [str(v) for v in ref.get("voucher_ids", [])],
-                        [int(r) for r in ref.get("row_numbers", [])],
-                    )
-                    st.markdown(
-                        render_evidence_card(
-                            rule_label=rule_label,
-                            summary=str(ref.get("summary", "")),
-                            vouchers_text=v_txt,
-                            rows_text=r_txt,
-                        ),
-                        unsafe_allow_html=True,
-                    )
+                st.markdown(render_grouped_evidence_list(evidence_refs), unsafe_allow_html=True)
 
 # ==============================================================================
-# Tab 5: 银企对账（多表交叉印证：凭证号强匹配 + T+N 容差 1 对 1 核销）
+# Tab 5: 银企对账（4 轮分层核销 + 独立对手方归一化开关 + N 对 1 合并流向视图）
 # ==============================================================================
 with tab_recon:
-    st.markdown("<div style='height:0.5rem;'></div>", unsafe_allow_html=True)
+    st.markdown("<div style='height:0.45rem;'></div>", unsafe_allow_html=True)
 
-    # 若加载的是历史批次且尚未缓存对账结果，尝试静默拉取已落库记录
     if st.session_state["reconciliation"] is None and source_mode == "history" and backend_online:
         try:
             st.session_state["reconciliation"] = client.get_batch_reconciliation(batch_id)
@@ -1029,7 +1284,7 @@ with tab_recon:
         run_recon_btn = st.button(
             "开始银企对账",
             type="primary",
-            use_container_width=True,
+            width="stretch",
             disabled=not backend_online,
             key="btn_run_recon",
         )
@@ -1038,12 +1293,12 @@ with tab_recon:
         demo_recon_btn = st.button(
             "一键载入演示银行流水",
             type="secondary",
-            use_container_width=True,
+            width="stretch",
             disabled=not backend_online,
             key="btn_demo_recon",
         )
 
-    opt_c1, opt_c2, _ = st.columns([1.4, 1.1, 2.5], gap="medium")
+    opt_c1, opt_c2, opt_c3, _ = st.columns([1.35, 1.3, 1.2, 1.2], gap="medium")
     with opt_c1:
         st.markdown("<div style='height:1.68rem;'></div>", unsafe_allow_html=True)
         enable_consolidated = st.checkbox(
@@ -1052,6 +1307,13 @@ with tab_recon:
             key="bank_enable_consolidated",
         )
     with opt_c2:
+        st.markdown("<div style='height:1.68rem;'></div>", unsafe_allow_html=True)
+        enable_fuzzy_party = st.checkbox(
+            "启用对手方实体归一化",
+            value=True,
+            key="bank_enable_fuzzy_party",
+        )
+    with opt_c3:
         fee_tolerance_yuan = st.number_input(
             "允许小额手续费尾差（元）",
             min_value=0.0,
@@ -1075,7 +1337,7 @@ with tab_recon:
                         date_tolerance_days=int(tolerance_days),
                         enable_consolidated_matching=bool(enable_consolidated),
                         fee_tolerance_yuan=f"{fee_tolerance_yuan:.2f}",
-                        enable_fuzzy_counterparty=bool(enable_consolidated),
+                        enable_fuzzy_counterparty=bool(enable_fuzzy_party),
                     )
                     st.session_state["workpaper_bytes"] = None
             except APIClientError as exc:
@@ -1084,7 +1346,7 @@ with tab_recon:
     if demo_recon_btn:
         try:
             demo_bank_name, demo_bank_bytes = get_demo_bank_csv_bytes()
-            with st.spinner("正在载入配套演示银行流水并执行银企对账..."):
+            with st.spinner("正在载入配套演示银行流水并执行 4 轮分层核销..."):
                 st.session_state["reconciliation"] = client.upload_bank_reconciliation(
                     batch_id=batch_id,
                     filename=demo_bank_name,
@@ -1092,7 +1354,7 @@ with tab_recon:
                     date_tolerance_days=int(tolerance_days),
                     enable_consolidated_matching=bool(enable_consolidated),
                     fee_tolerance_yuan=f"{fee_tolerance_yuan:.2f}",
-                    enable_fuzzy_counterparty=bool(enable_consolidated),
+                    enable_fuzzy_counterparty=bool(enable_fuzzy_party),
                 )
                 st.session_state["workpaper_bytes"] = None
         except APIClientError as exc:
@@ -1100,7 +1362,7 @@ with tab_recon:
 
     recon_data: dict[str, Any] | None = st.session_state["reconciliation"]
     if recon_data is None:
-        st.info("上传外部银行对账单 CSV 或点击「一键载入演示银行流水」，即可与当前批次账面报销进行 1 对 1 交叉核销。")
+        st.info("上传外部银行对账单 CSV 或点击「一键载入演示银行流水」，即可执行 4 轮分层银企核销，支持 N 对 1 合并付款与手续费尾差。")
     else:
         r_sum = recon_data.get("summary", {})
         r_items = recon_data.get("items", [])
@@ -1114,17 +1376,19 @@ with tab_recon:
         bank_only_cnt = int(r_sum.get("bank_only_count", 0))
         match_rate = float(r_sum.get("match_rate", 0.0))
         diff_total_cnt = mismatch_cnt + book_only_cnt + bank_only_cnt
+        cons_groups_cnt = int(r_sum.get("consolidated_group_count", 0))
+        fee_adj_cnt = int(r_sum.get("fee_adjusted_count", 0))
 
-        st.markdown("<div style='height:0.6rem;'></div>", unsafe_allow_html=True)
+        st.markdown("<div style='height:0.55rem;'></div>", unsafe_allow_html=True)
         rk1, rk2, rk3, rk4 = st.columns(4, gap="medium")
         with rk1:
             st.markdown(
-                render_kpi_card("账面报销总额", f"¥{book_total_dec:,.2f}", "", accent_color="#1A56FF"),
+                render_kpi_card("账面报销总额", f"¥{book_total_dec:,.2f}", f"N 对 1 合并核销 {cons_groups_cnt} 组", accent_color="#1A56FF"),
                 unsafe_allow_html=True,
             )
         with rk2:
             st.markdown(
-                render_kpi_card("银行实付总额", f"¥{bank_total_dec:,.2f}", "", accent_color="#0F172A"),
+                render_kpi_card("银行实付总额", f"¥{bank_total_dec:,.2f}", f"手续费尾差核销 {fee_adj_cnt} 笔", accent_color="#0F172A"),
                 unsafe_allow_html=True,
             )
         with rk3:
@@ -1133,7 +1397,7 @@ with tab_recon:
                 render_kpi_card(
                     "勾稽一致率",
                     f"{match_rate:.1f}%",
-                    "",
+                    f"完全勾稽 {matched_cnt} 笔",
                     accent_color=rate_color,
                     value_color=rate_color,
                 ),
@@ -1141,11 +1405,12 @@ with tab_recon:
             )
         with rk4:
             diff_color = "#E11D48" if (mismatch_cnt > 0 or book_only_cnt > 0) else ("#D97706" if bank_only_cnt > 0 else "#059669")
+            balance_text = "恒等式平衡通过" if r_sum.get("is_balanced") else "恒等式异常"
             st.markdown(
                 render_kpi_card(
                     "差异总项数",
                     f"{diff_total_cnt} 项",
-                    "",
+                    f"净差额 ¥{net_diff_dec:,.2f} · {balance_text}",
                     accent_color=diff_color,
                     value_color=diff_color,
                     show_divider=False,
@@ -1153,13 +1418,19 @@ with tab_recon:
                 unsafe_allow_html=True,
             )
 
-        balance_text = "恒等式平衡校验通过" if r_sum.get("is_balanced") else "恒等式异常"
         st.caption(
-            f"勾稽笔数：{matched_cnt} 笔 ｜ 金额不符：{mismatch_cnt} 项 ｜ 有账无银：{book_only_cnt} 项 ｜ "
-            f"有银无账：{bank_only_cnt} 项 ｜ 账银净差额：¥{net_diff_dec:,.2f} ｜ {balance_text}"
+            f"金额不符：{mismatch_cnt} 项 ｜ 有账无银：{book_only_cnt} 项 ｜ 有银无账：{bank_only_cnt} 项 ｜ "
+            f"N 对 1 合并核销：{cons_groups_cnt} 组 ｜ 手续费尾差核销：{fee_adj_cnt} 笔"
         )
 
-        st.markdown("<div style='height:0.4rem;'></div>", unsafe_allow_html=True)
+        # N 对 1 合并付款流向视图（存在合并组时默认展开）
+        cons_groups = group_consolidated_reconciliation(r_items)
+        if cons_groups:
+            with st.expander(f"合并付款核销流向视图（共 {len(cons_groups)} 组）", expanded=True):
+                for grp in cons_groups:
+                    st.markdown(render_consolidated_group_card(grp), unsafe_allow_html=True)
+
+        st.markdown("<div style='height:0.35rem;'></div>", unsafe_allow_html=True)
         status_label_map = {
             "MATCHED": "完全勾稽",
             "AMOUNT_MISMATCH": "金额不符",
@@ -1237,16 +1508,19 @@ with tab_recon:
             styled_recon = df_recon.style.apply(_style_recon_status, subset=["对账状态"])
             st.dataframe(
                 styled_recon,
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 height=460,
                 column_config={
-                    "对账状态": st.column_config.TextColumn("对账状态", width="small"),
-                    "凭证号": st.column_config.TextColumn("凭证号", width="medium"),
-                    "银行流水号": st.column_config.TextColumn("银行流水号", width="medium"),
-                    "日期（账/银）": st.column_config.TextColumn("日期（账/银）", width="medium"),
-                    "对手方": st.column_config.TextColumn("对手方", width="medium"),
-                    "核对说明": st.column_config.TextColumn("核对说明", width="large"),
+                    "对账状态": st.column_config.TextColumn("对账状态", width=85),
+                    "凭证号": st.column_config.TextColumn("凭证号", width=110),
+                    "银行流水号": st.column_config.TextColumn("银行流水号", width=120),
+                    "日期（账/银）": st.column_config.TextColumn("日期（账/银）", width=170),
+                    "对手方": st.column_config.TextColumn("对手方", width=115),
+                    "账面金额": st.column_config.TextColumn("账面金额", width=95),
+                    "银行金额": st.column_config.TextColumn("银行金额", width=95),
+                    "差额（账-银）": st.column_config.TextColumn("差额（账-银）", width=95),
+                    "核对说明": st.column_config.TextColumn("核对说明", width=260),
                 },
             )
         else:

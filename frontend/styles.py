@@ -65,11 +65,10 @@ def get_custom_css() -> str:
     [data-testid="stDeployButton"],
     .stAppDeployButton,
     [data-testid="stAppDeployButton"] {display: none !important;}
-    [data-testid="stToolbar"] {visibility: hidden !important;}
     [data-testid="stAppViewContainer"] {background-color: #FFFFFF;}
     header[data-testid="stHeader"] {
         background-color: transparent !important;
-        height: 1.5rem !important;
+        height: 2rem !important;
     }
 
     /* 彻底放开宽屏容器宽度，避免窄栏挤压 */
@@ -416,6 +415,173 @@ def get_custom_css() -> str:
         color: #0F172A !important;
         font-weight: 700 !important;
     }
+
+    /* v3.5 白盒标签与 N 对 1 合并付款流向卡 */
+    .lg-explain-pill {
+        display: inline-block;
+        font-size: 0.76rem;
+        color: #1A56FF;
+        background-color: #EFF6FF;
+        border: 1px solid #BFDBFE;
+        border-radius: 6px;
+        padding: 0.16rem 0.52rem;
+        margin: 0.18rem 0.32rem 0.12rem 0;
+    }
+    .lg-flow-card {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        background-color: #FAFBFD;
+        border: 1px solid #E5E7EB;
+        border-radius: 10px;
+        padding: 0.8rem 1.05rem;
+        margin-bottom: 0.55rem;
+        flex-wrap: wrap;
+    }
+    .lg-flow-left { flex: 1.4; min-width: 220px; }
+    .lg-flow-mid {
+        flex: 0.7;
+        min-width: 110px;
+        text-align: center;
+        font-size: 0.78rem;
+        color: #1A56FF;
+        font-weight: 600;
+    }
+    .lg-flow-right {
+        flex: 1.1;
+        min-width: 190px;
+        text-align: right;
+    }
+    .lg-flow-exp-row {
+        font-size: 0.82rem;
+        color: #334155;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        line-height: 1.6;
+    }
+
+    /* 正式内部审计报告纸张排版（限定作用域：仅作用于含 .lg-memo-header 的报告容器） */
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.lg-memo-header) {
+        background-color: #FFFFFF !important;
+        border: 1px solid #E2E8F0 !important;
+        border-radius: 10px !important;
+        padding: 1.35rem 1.65rem 1.15rem 1.65rem !important;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03) !important;
+    }
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.lg-memo-header) h1,
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.lg-memo-header) h2,
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.lg-memo-header) h3 {
+        font-size: 1.02rem !important;
+        font-weight: 700 !important;
+        color: #0F172A !important;
+        margin-top: 1.1rem !important;
+        margin-bottom: 0.45rem !important;
+        line-height: 1.4 !important;
+    }
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.lg-memo-header) h4 {
+        font-size: 0.96rem !important;
+        font-weight: 700 !important;
+        color: #0F172A !important;
+        padding-left: 0.55rem !important;
+        border-left: 3px solid #0F172A !important;
+        margin-top: 1.25rem !important;
+        margin-bottom: 0.5rem !important;
+        line-height: 1.35 !important;
+    }
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.lg-memo-header) p,
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.lg-memo-header) li {
+        font-size: 0.89rem !important;
+        color: #334155 !important;
+        line-height: 1.78 !important;
+        margin-bottom: 0.42rem !important;
+    }
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.lg-memo-header) table {
+        width: 100% !important;
+        border-collapse: collapse !important;
+        margin: 0.65rem 0 0.95rem 0 !important;
+        font-size: 0.83rem !important;
+        font-variant-numeric: tabular-nums !important;
+    }
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.lg-memo-header) th {
+        background-color: #F8FAFC !important;
+        color: #0F172A !important;
+        font-weight: 700 !important;
+        text-align: left !important;
+        padding: 0.48rem 0.65rem !important;
+        border-top: 1px solid #E2E8F0 !important;
+        border-bottom: 1px solid #CBD5E1 !important;
+    }
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.lg-memo-header) td {
+        color: #334155 !important;
+        padding: 0.44rem 0.65rem !important;
+        border-bottom: 1px solid #F1F5F9 !important;
+    }
+    .lg-memo-header { margin-bottom: 0.95rem; }
+    .lg-memo-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        flex-wrap: wrap;
+        margin-bottom: 0.55rem;
+    }
+    .lg-memo-title {
+        font-size: 1.18rem;
+        font-weight: 750;
+        color: #0F172A;
+        letter-spacing: -0.01em;
+        line-height: 1.3;
+    }
+    .lg-memo-meta {
+        background-color: #F8FAFC;
+        border-top: 1px solid #E2E8F0;
+        border-bottom: 1px solid #E2E8F0;
+        padding: 0.42rem 0.7rem;
+        font-size: 0.76rem;
+        color: #475569;
+        line-height: 1.5;
+    }
+    .lg-memo-footer {
+        margin-top: 1.25rem;
+        padding-top: 0.65rem;
+        border-top: 1px solid #E2E8F0;
+        font-size: 0.76rem;
+        color: #64748B;
+    }
+    .lg-ev-group { margin-bottom: 1.05rem; }
+    .lg-ev-group-head {
+        display: flex;
+        align-items: center;
+        gap: 0.42rem;
+        font-size: 0.84rem;
+        font-weight: 700;
+        color: #0F172A;
+        padding-bottom: 0.32rem;
+        border-bottom: 1px solid #E2E8F0;
+        margin-bottom: 0.1rem;
+    }
+    .lg-ev-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        display: inline-block;
+        flex-shrink: 0;
+    }
+    .lg-ev-row {
+        padding: 0.48rem 0.15rem;
+        border-bottom: 1px solid #F1F5F9;
+    }
+    .lg-ev-row-sum {
+        font-size: 0.8rem;
+        color: #334155;
+        line-height: 1.48;
+    }
+    .lg-ev-row-ref {
+        font-size: 0.73rem;
+        color: #64748B;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        margin-top: 0.16rem;
+    }
     </style>
     """
 
@@ -615,3 +781,134 @@ def render_empty_state() -> str:
         </div>
     </div>
     """
+
+
+def render_consolidated_group_card(group: dict[str, Any]) -> str:
+    """渲染 N 对 1 合并付款核销视觉流向卡片（全量 html.escape 防 XSS）。"""
+    safe_party = html.escape(str(group.get("counterparty", "—")))
+    safe_btx = html.escape(str(group.get("bank_tx_id", "—")))
+    safe_tx_date = html.escape(str(group.get("tx_date", "—")))
+    bundle_size = int(group.get("bundle_size", len(group.get("expenses") or [])))
+    bank_total = html.escape(f"¥{group.get('total_bank_amount', '0.00')}")
+    diff_val = group.get("total_diff_amount")
+    diff_text = f"尾差 ¥{html.escape(str(diff_val))}" if diff_val and str(diff_val) not in ("0", "0.00") else "零尾差精准平衡"
+
+    exp_rows_html = "".join(
+        f'<div class="lg-flow-exp-row">'
+        f'{html.escape(str(e.get("voucher_id", "—")))} · {html.escape(str(e.get("expense_date", "—")))} · '
+        f'<b>¥{html.escape(str(e.get("book_amount", "0.00")))}</b></div>'
+        for e in (group.get("expenses") or [])
+    )
+
+    return (
+        f'<div class="lg-flow-card">'
+        f'<div class="lg-flow-left">{exp_rows_html}</div>'
+        f'<div class="lg-flow-mid">合并 {bundle_size} 笔 ──→<br>'
+        f'<span style="font-size:0.72rem;color:#64748B;font-weight:500;">{diff_text}</span></div>'
+        f'<div class="lg-flow-right">'
+        f'<div style="font-size:0.96rem;font-weight:750;color:#0F172A;font-variant-numeric:tabular-nums;">{bank_total}</div>'
+        f'<div style="font-size:0.78rem;color:#475569;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;">{safe_btx} · {safe_tx_date}</div>'
+        f'<div style="font-size:0.76rem;color:#64748B;">{safe_party}</div>'
+        f'</div></div>'
+    )
+
+
+def render_memo_header(
+    batch_id: int,
+    source_file: str,
+    model_name: str,
+    human_ts: str,
+    verification: dict[str, Any] | None = None,
+) -> str:
+    """渲染正式内审报告公文页眉与紧凑护栏微徽章（全量 html.escape 防 XSS）。"""
+    year = (str(human_ts or "")[:4]) if len(str(human_ts or "")) >= 4 and str(human_ts)[:4].isdigit() else "2026"
+    report_no = f"LG-IA-{year}-{int(batch_id):04d}"
+
+    badge_html = ""
+    if isinstance(verification, dict):
+        v_status = str(verification.get("status", "PASSED"))
+        v_cnt = int(verification.get("checked_vouchers_count", 0))
+        a_cnt = int(verification.get("checked_amounts_count", 0))
+        stats_short = f"核验 {v_cnt} 凭证 · {a_cnt} 金额"
+        if v_status == "PASSED":
+            badge_html = f'<span class="lg-badge lg-badge-clean">✓ 事实核验通过 · {html.escape(stats_short)}</span>'
+        elif v_status == "CORRECTED":
+            badge_html = f'<span class="lg-badge lg-badge-medium">↺ 护栏已自动纠偏 · {html.escape(stats_short)}</span>'
+        elif v_status == "FLAGGED":
+            badge_html = '<span class="lg-badge lg-badge-high">⚠ 需人工复核</span>'
+
+    safe_file = html.escape(str(source_file or "—"))
+    safe_model = html.escape(str(model_name or "unknown"))
+    safe_ts = html.escape(str(human_ts or "—"))
+
+    return (
+        f'<div class="lg-memo-header">'
+        f'<div class="lg-memo-top">'
+        f'<span class="lg-memo-title">关于费用报销流水（批次 #{int(batch_id)}）的专项内部审计报告</span>'
+        f"{badge_html}"
+        f"</div>"
+        f'<div class="lg-memo-meta">'
+        f'报告编号 <b>{html.escape(report_no)}</b> &nbsp;｜&nbsp; '
+        f"审计对象 {safe_file} &nbsp;｜&nbsp; "
+        f"出具时间 {safe_ts} &nbsp;｜&nbsp; "
+        f"引擎 {safe_model}"
+        f"</div>"
+        f"</div>"
+    )
+
+
+def render_grouped_evidence_list(evidence_refs: list[dict[str, Any]]) -> str:
+    """按规则类型分组渲染极简无框溯源证据清单（高危排前、全量 html.escape 防 XSS）。"""
+    if not evidence_refs:
+        return ""
+
+    groups: dict[str, dict[str, Any]] = {}
+    for ref in evidence_refs:
+        rule_name = str(ref.get("rule_name", "unknown"))
+        rule_label, severity = get_rule_meta(rule_name)
+        if rule_name not in groups:
+            groups[rule_name] = {
+                "label": rule_label,
+                "severity": severity,
+                "items": [],
+            }
+        groups[rule_name]["items"].append(ref)
+
+    sev_order = {"high": 0, "medium": 1}
+    ordered_groups = sorted(
+        groups.values(),
+        key=lambda g: (sev_order.get(g["severity"], 1), -len(g["items"]), g["label"]),
+    )
+
+    sections: list[str] = []
+    for grp in ordered_groups:
+        dot_color = get_severity_color(grp["severity"])
+        safe_label = html.escape(str(grp["label"]))
+        count = len(grp["items"])
+
+        rows_html_parts: list[str] = []
+        for item in grp["items"]:
+            safe_sum = html.escape(str(item.get("summary", "")))
+            v_ids = [str(v) for v in item.get("voucher_ids") or []]
+            r_nums = [int(r) for r in item.get("row_numbers") or []]
+            v_txt = html.escape("、".join(v_ids)) if v_ids else "—"
+            r_txt = html.escape("、".join(f"第{r}行" for r in r_nums)) if r_nums else "—"
+            rows_html_parts.append(
+                f'<div class="lg-ev-row">'
+                f'<div class="lg-ev-row-sum">{safe_sum}</div>'
+                f'<div class="lg-ev-row-ref">凭证 {v_txt} · {r_txt}</div>'
+                f"</div>"
+            )
+
+        sections.append(
+            f'<div class="lg-ev-group">'
+            f'<div class="lg-ev-group-head">'
+            f'<span class="lg-ev-dot" style="background:{dot_color};"></span>'
+            f"<span>{safe_label}</span>"
+            f'<span style="color:#64748B;font-weight:500;font-size:0.78rem;">· {count} 组</span>'
+            f"</div>"
+            f"{''.join(rows_html_parts)}"
+            f"</div>"
+        )
+
+    return "".join(sections)
