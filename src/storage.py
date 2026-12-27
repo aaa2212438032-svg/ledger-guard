@@ -143,6 +143,24 @@ def init_db(db_path: str | Path) -> None:
                     header_row_index INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS batch_metadata (
+                    batch_id INTEGER PRIMARY KEY,
+                    dirty_records_json TEXT NOT NULL DEFAULT '[]',
+                    reversal_pairs_json TEXT NOT NULL DEFAULT '[]',
+                    unmatched_reversals_json TEXT NOT NULL DEFAULT '[]',
+                    skipped_procedures_json TEXT NOT NULL DEFAULT '[]',
+                    audit_params_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (batch_id) REFERENCES import_batches(id)
+                );
+
+                CREATE TABLE IF NOT EXISTS batch_reports (
+                    batch_id INTEGER PRIMARY KEY,
+                    report_json TEXT NOT NULL,
+                    generated_at TEXT NOT NULL,
+                    FOREIGN KEY (batch_id) REFERENCES import_batches(id)
+                );
                 """
             )
             # 幂等无损增量迁移：兼容 v0.2-v2.2 老库中尚未包含复核字段的 audit_alerts 表
@@ -857,5 +875,216 @@ def find_import_template_by_signature(
             "header_row_index": int(row["header_row_index"]),
             "created_at": str(row["created_at"]),
         }
+    finally:
+        conn.close()
+
+
+def save_batch_metadata(
+    db_path: str | Path,
+    batch_id: int,
+    *,
+    dirty_records: list[dict[str, Any]] | None = None,
+    reversal_pairs: list[dict[str, Any]] | None = None,
+    unmatched_reversals: list[dict[str, Any]] | None = None,
+    skipped_procedures: list[dict[str, Any]] | None = None,
+    audit_params: dict[str, Any] | None = None,
+) -> None:
+    """保存或增量更新批次元数据（剔除清单、红字冲销配对、跳过程序、审计参数）。"""
+    conn = get_connection(db_path)
+    now_iso = _utc_now_iso()
+    try:
+        with conn:
+            existing = conn.execute(
+                "SELECT * FROM batch_metadata WHERE batch_id = ? LIMIT 1",
+                (batch_id,),
+            ).fetchone()
+            dirty_json = (
+                serialize_details(dirty_records)
+                if dirty_records is not None
+                else (existing["dirty_records_json"] if existing else "[]")
+            )
+            pairs_json = (
+                serialize_details(reversal_pairs)
+                if reversal_pairs is not None
+                else (existing["reversal_pairs_json"] if existing else "[]")
+            )
+            unmatched_json = (
+                serialize_details(unmatched_reversals)
+                if unmatched_reversals is not None
+                else (existing["unmatched_reversals_json"] if existing else "[]")
+            )
+            skipped_json = (
+                serialize_details(skipped_procedures)
+                if skipped_procedures is not None
+                else (existing["skipped_procedures_json"] if existing else "[]")
+            )
+            params_json = (
+                serialize_details(audit_params)
+                if audit_params is not None
+                else (existing["audit_params_json"] if existing else "{}")
+            )
+            conn.execute(
+                """
+                INSERT INTO batch_metadata (
+                    batch_id, dirty_records_json, reversal_pairs_json,
+                    unmatched_reversals_json, skipped_procedures_json,
+                    audit_params_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(batch_id) DO UPDATE SET
+                    dirty_records_json = excluded.dirty_records_json,
+                    reversal_pairs_json = excluded.reversal_pairs_json,
+                    unmatched_reversals_json = excluded.unmatched_reversals_json,
+                    skipped_procedures_json = excluded.skipped_procedures_json,
+                    audit_params_json = excluded.audit_params_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    batch_id,
+                    dirty_json,
+                    pairs_json,
+                    unmatched_json,
+                    skipped_json,
+                    params_json,
+                    now_iso,
+                ),
+            )
+    finally:
+        conn.close()
+
+
+def get_batch_metadata(db_path: str | Path, batch_id: int) -> dict[str, Any]:
+    """查询批次元数据；老批次尚无记录时安全返回空列表与空字典。"""
+    conn = get_connection(db_path)
+    try:
+        row = conn.execute(
+            "SELECT * FROM batch_metadata WHERE batch_id = ? LIMIT 1",
+            (batch_id,),
+        ).fetchone()
+        if row is None:
+            return {
+                "batch_id": batch_id,
+                "dirty_records": [],
+                "reversal_pairs": [],
+                "unmatched_reversals": [],
+                "skipped_procedures": [],
+                "audit_params": {},
+            }
+        return {
+            "batch_id": batch_id,
+            "dirty_records": json.loads(row["dirty_records_json"] or "[]"),
+            "reversal_pairs": json.loads(row["reversal_pairs_json"] or "[]"),
+            "unmatched_reversals": json.loads(row["unmatched_reversals_json"] or "[]"),
+            "skipped_procedures": json.loads(row["skipped_procedures_json"] or "[]"),
+            "audit_params": json.loads(row["audit_params_json"] or "{}"),
+        }
+    finally:
+        conn.close()
+
+
+def save_batch_report(
+    db_path: str | Path,
+    batch_id: int,
+    report_data: dict[str, Any],
+) -> None:
+    """持久化保存指定批次最新生成的专项内部审计报告 JSON。"""
+    conn = get_connection(db_path)
+    generated_at = str(report_data.get("generated_at") or _utc_now_iso())
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO batch_reports (batch_id, report_json, generated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(batch_id) DO UPDATE SET
+                    report_json = excluded.report_json,
+                    generated_at = excluded.generated_at
+                """,
+                (batch_id, serialize_details(report_data), generated_at),
+            )
+    finally:
+        conn.close()
+
+
+def get_batch_report(db_path: str | Path, batch_id: int) -> dict[str, Any] | None:
+    """读取已保存的批次专项内部审计报告，不存在则返回 None。"""
+    conn = get_connection(db_path)
+    try:
+        row = conn.execute(
+            "SELECT report_json FROM batch_reports WHERE batch_id = ? LIMIT 1",
+            (batch_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return json.loads(row["report_json"])
+    finally:
+        conn.close()
+
+
+def replace_batch_alerts(
+    db_path: str | Path,
+    batch_id: int,
+    alerts: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """在同一原子事务内重刷指定批次的告警记录，并清除旧版已生成报告。"""
+    now_iso = _utc_now_iso()
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            conn.execute("DELETE FROM audit_alerts WHERE batch_id = ?", (batch_id,))
+            conn.execute("DELETE FROM batch_reports WHERE batch_id = ?", (batch_id,))
+            alert_params = [
+                (
+                    batch_id,
+                    str(alert["rule_name"]),
+                    str(alert["summary"]),
+                    serialize_details(alert.get("details", {})),
+                    now_iso,
+                )
+                for alert in alerts
+            ]
+            if alert_params:
+                conn.executemany(
+                    """
+                    INSERT INTO audit_alerts (
+                        batch_id, rule_name, summary, details_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    alert_params,
+                )
+        rows = conn.execute(
+            """
+            SELECT
+                id, batch_id, rule_name, summary, details_json, created_at,
+                review_status, reviewer, review_comment, reviewed_at
+            FROM audit_alerts
+            WHERE batch_id = ?
+            ORDER BY id ASC
+            """,
+            (batch_id,),
+        ).fetchall()
+        return [_row_to_alert_dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def delete_batch(db_path: str | Path, batch_id: int) -> bool:
+    """按外键依赖顺序原子删除指定批次及其全部关联记录。"""
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            exists = conn.execute(
+                "SELECT 1 FROM import_batches WHERE id = ? LIMIT 1",
+                (batch_id,),
+            ).fetchone()
+            if exists is None:
+                return False
+            conn.execute("DELETE FROM reconciliation_results WHERE batch_id = ?", (batch_id,))
+            conn.execute("DELETE FROM bank_statements WHERE batch_id = ?", (batch_id,))
+            conn.execute("DELETE FROM audit_alerts WHERE batch_id = ?", (batch_id,))
+            conn.execute("DELETE FROM expenses WHERE batch_id = ?", (batch_id,))
+            conn.execute("DELETE FROM batch_reports WHERE batch_id = ?", (batch_id,))
+            conn.execute("DELETE FROM batch_metadata WHERE batch_id = ?", (batch_id,))
+            conn.execute("DELETE FROM import_batches WHERE id = ?", (batch_id,))
+            return True
     finally:
         conn.close()

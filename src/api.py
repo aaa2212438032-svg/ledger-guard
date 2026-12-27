@@ -15,6 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Response, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from src.cleaner import clean_rows, load_and_clean_csv, load_and_clean_file, split_clean_and_reversals
 from src.llm_client import (
@@ -42,8 +45,10 @@ from src.schemas import (
     BatchExpensesResponse,
     BatchListItem,
     BatchListResponse,
+    BatchMetadataResponse,
     BatchReportResponse,
     BatchSummaryResponse,
+    DeleteBatchResponse,
     DepartmentSummaryItem,
     DirtyRecordItem,
     EvidenceRef,
@@ -51,6 +56,8 @@ from src.schemas import (
     HealthResponse,
     IngestTemplateItem,
     IngestTemplatesResponse,
+    ReauditBatchRequest,
+    ReauditBatchResponse,
     ReconciliationItem,
     ReconciliationResponse,
     ReconciliationSummary,
@@ -64,18 +71,24 @@ from src.schemas import (
 )
 from src.storage import (
     batch_exists,
+    delete_batch,
     find_import_template_by_signature,
     get_alert_by_id,
     get_bank_reconciliation,
     get_batch,
     get_batch_alerts,
     get_batch_expenses,
+    get_batch_metadata,
+    get_batch_report,
     get_department_summary,
     init_db,
     list_batches,
     list_import_templates,
+    replace_batch_alerts,
     save_audit_run,
     save_bank_reconciliation,
+    save_batch_metadata,
+    save_batch_report,
     save_import_template,
     update_alert_review,
     yuan_to_cents,
@@ -106,6 +119,18 @@ app = FastAPI(
     version=APP_VERSION,
     description="企业费用流水异常排查与审计留痕后端接口（v0.3）。",
     lifespan=lifespan,
+)
+
+# 允许本地现代 Web 前端（Vite dev server）跨域访问
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
 )
 
 
@@ -360,6 +385,57 @@ async def upload_and_audit_csv(
         dirty_records=dirty_records,
         alerts=storage_alerts,
     )
+    save_batch_metadata(
+        db_path,
+        batch_id,
+        dirty_records=[
+            {
+                "row_number": item["row_number"],
+                "voucher_id": item["voucher_id"],
+                "reasons": item["reasons"],
+            }
+            for item in dirty_records
+        ],
+        reversal_pairs=[
+            {
+                "original_voucher_id": p["original_voucher_id"],
+                "original_row_number": p["original_row_number"],
+                "original_date": p["original_date"],
+                "reversal_voucher_id": p["reversal_voucher_id"],
+                "reversal_row_number": p["reversal_row_number"],
+                "reversal_date": p["reversal_date"],
+                "department": p["department"],
+                "vendor": p["vendor"],
+                "amount": f"{p['amount']:.2f}",
+            }
+            for p in paired_reversals
+        ],
+        unmatched_reversals=[
+            {
+                "voucher_id": u["voucher_id"],
+                "row_number": u["row_number"],
+                "expense_date": u["expense_date"],
+                "department": u["department"],
+                "vendor": u["vendor"],
+                "amount": f"{u['amount']:.2f}",
+                "note": u["note"],
+            }
+            for u in unmatched_reversals
+        ],
+        audit_params={
+            "split_window_days": split_window_days,
+            "materiality_threshold": str(materiality_threshold),
+            "enable_timing_rules": enable_timing_rules,
+            "enable_keyword_rules": enable_keyword_rules,
+            "enable_fuzzy_vendor": enable_fuzzy_vendor,
+            "duplicate_date_tolerance": duplicate_date_tolerance,
+            "outlier_method": outlier_method,
+            "min_group_size": min_group_size,
+            "allow_reversals": allow_reversals,
+            "split_threshold": str(split_threshold),
+            "exempt_travel_weekend": exempt_travel_weekend,
+        },
+    )
     saved_alerts = get_batch_alerts(db_path, batch_id)
 
     return UploadAuditResponse(
@@ -528,7 +604,7 @@ def create_batch_report(
     except LLMServiceError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    return BatchReportResponse(
+    resp_obj = BatchReportResponse(
         batch_id=report_data["batch_id"],
         source_file=report_data["source_file"],
         model=report_data["model"],
@@ -547,6 +623,8 @@ def create_batch_report(
             else None
         ),
     )
+    save_batch_report(db_path, batch_id, resp_obj.model_dump())
+    return resp_obj
 
 
 def _format_reconciliation_response(
@@ -1058,6 +1136,58 @@ async def ingest_commit(
         dirty_records=dirty_records,
         alerts=storage_alerts,
     )
+    save_batch_metadata(
+        db_path,
+        batch_id,
+        dirty_records=[
+            {
+                "row_number": item["row_number"],
+                "voucher_id": item["voucher_id"],
+                "reasons": item["reasons"],
+            }
+            for item in dirty_records
+        ],
+        reversal_pairs=[
+            {
+                "original_voucher_id": p["original_voucher_id"],
+                "original_row_number": p["original_row_number"],
+                "original_date": p["original_date"],
+                "reversal_voucher_id": p["reversal_voucher_id"],
+                "reversal_row_number": p["reversal_row_number"],
+                "reversal_date": p["reversal_date"],
+                "department": p["department"],
+                "vendor": p["vendor"],
+                "amount": f"{p['amount']:.2f}",
+            }
+            for p in paired_reversals
+        ],
+        unmatched_reversals=[
+            {
+                "voucher_id": u["voucher_id"],
+                "row_number": u["row_number"],
+                "expense_date": u["expense_date"],
+                "department": u["department"],
+                "vendor": u["vendor"],
+                "amount": f"{u['amount']:.2f}",
+                "note": u["note"],
+            }
+            for u in unmatched_reversals
+        ],
+        skipped_procedures=list(extracted["skipped_procedures"]),
+        audit_params={
+            "split_window_days": split_window_days,
+            "materiality_threshold": str(materiality_threshold),
+            "enable_timing_rules": enable_timing_rules,
+            "enable_keyword_rules": enable_keyword_rules,
+            "enable_fuzzy_vendor": enable_fuzzy_vendor,
+            "duplicate_date_tolerance": duplicate_date_tolerance,
+            "outlier_method": outlier_method,
+            "min_group_size": min_group_size,
+            "allow_reversals": allow_reversals,
+            "split_threshold": str(split_threshold),
+            "exempt_travel_weekend": exempt_travel_weekend,
+        },
+    )
     saved_alerts = get_batch_alerts(db_path, batch_id)
 
     return UploadAuditResponse(
@@ -1123,3 +1253,179 @@ def read_ingest_templates(
     init_db(db_path)
     rows = list_import_templates(db_path, file_kind=file_kind)
     return IngestTemplatesResponse(templates=[IngestTemplateItem(**r) for r in rows])
+
+
+@app.get(
+    "/api/v1/batches/{batch_id}/metadata",
+    response_model=BatchMetadataResponse,
+    tags=["审计排查"],
+)
+def read_batch_metadata(
+    batch_id: int,
+    db_path: Path = Depends(get_db_path),
+) -> BatchMetadataResponse:
+    """读取批次持久化元数据（剔除记录、红字冲销、跳过程序、审计参数）。"""
+    init_db(db_path)
+    if not batch_exists(db_path, batch_id):
+        raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
+    meta = get_batch_metadata(db_path, batch_id)
+    return BatchMetadataResponse(**meta)
+
+
+@app.get(
+    "/api/v1/batches/{batch_id}/report",
+    response_model=BatchReportResponse,
+    tags=["风险简报"],
+)
+def read_saved_batch_report(
+    batch_id: int,
+    db_path: Path = Depends(get_db_path),
+) -> BatchReportResponse:
+    """读取已持久化保存的最新专项内部审计报告（无需重新调用模型）。"""
+    init_db(db_path)
+    if not batch_exists(db_path, batch_id):
+        raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
+    saved = get_batch_report(db_path, batch_id)
+    if saved is None:
+        raise HTTPException(status_code=404, detail="该批次尚未保存已生成的审计报告")
+    return BatchReportResponse(**saved)
+
+
+@app.delete(
+    "/api/v1/batches/{batch_id}",
+    response_model=DeleteBatchResponse,
+    tags=["审计排查"],
+)
+def remove_batch(
+    batch_id: int,
+    db_path: Path = Depends(get_db_path),
+) -> DeleteBatchResponse:
+    """删除指定历史审计批次及其全部关联数据。"""
+    init_db(db_path)
+    ok = delete_batch(db_path, batch_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
+    return DeleteBatchResponse(deleted=True, batch_id=batch_id)
+
+
+@app.post(
+    "/api/v1/batches/{batch_id}/reaudit",
+    response_model=ReauditBatchResponse,
+    tags=["审计排查"],
+)
+def reaudit_existing_batch(
+    batch_id: int,
+    payload: ReauditBatchRequest,
+    db_path: Path = Depends(get_db_path),
+) -> ReauditBatchResponse:
+    """对已入库批次原地按新参数重新执行审计规则（无需重新上传文件）。"""
+    init_db(db_path)
+    if not batch_exists(db_path, batch_id):
+        raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
+
+    if payload.split_window_days < 1 or payload.split_window_days > 30:
+        raise HTTPException(status_code=400, detail="split_window_days 必须在 1 到 30 之间")
+    try:
+        split_threshold = Decimal(str(payload.split_threshold))
+        materiality_threshold = Decimal(str(payload.materiality_threshold))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="金额参数格式无效") from exc
+    if split_threshold <= 0:
+        raise HTTPException(status_code=400, detail="split_threshold 必须大于 0")
+    if materiality_threshold < 0:
+        raise HTTPException(status_code=400, detail="materiality_threshold 不能小于 0")
+    if payload.outlier_method not in ("iqr", "log_iqr"):
+        raise HTTPException(status_code=400, detail="outlier_method 仅支持 'iqr' 或 'log_iqr'")
+
+    active_records = get_batch_expenses(db_path, batch_id)
+    duplicate_alerts = detect_duplicate_claims(
+        active_records,
+        enable_fuzzy_vendor=payload.enable_fuzzy_vendor,
+        date_tolerance_days=payload.duplicate_date_tolerance,
+    )
+    split_alerts = detect_split_approvals(
+        active_records,
+        threshold=split_threshold,
+        window_days=payload.split_window_days,
+        enable_fuzzy_vendor=payload.enable_fuzzy_vendor,
+        min_single_ratio=Decimal("0.30") if payload.enable_fuzzy_vendor else Decimal("0"),
+        exclude_exact_duplicates=payload.enable_fuzzy_vendor,
+    )
+    outlier_alerts = detect_amount_outliers(
+        active_records,
+        iqr_multiplier=Decimal("2.5") if payload.outlier_method == "log_iqr" else Decimal("1.5"),
+        min_group_size=max(4, payload.min_group_size),
+        materiality_threshold=materiality_threshold,
+        method=payload.outlier_method,
+    )
+    timing_alerts = (
+        detect_timing_anomalies(
+            active_records,
+            materiality_threshold=materiality_threshold,
+            exempt_travel_weekend=payload.exempt_travel_weekend,
+        )
+        if payload.enable_timing_rules
+        else []
+    )
+    keyword_alerts = (
+        detect_keyword_red_flags(active_records)
+        if payload.enable_keyword_rules
+        else []
+    )
+    storage_alerts = _adapt_alerts_for_storage(
+        duplicate_alerts,
+        split_alerts,
+        outlier_alerts,
+        timing_alerts=timing_alerts,
+        keyword_alerts=keyword_alerts,
+    )
+    saved_alerts = replace_batch_alerts(db_path, batch_id, storage_alerts)
+    params_dict = {
+        "split_window_days": payload.split_window_days,
+        "materiality_threshold": str(materiality_threshold),
+        "enable_timing_rules": payload.enable_timing_rules,
+        "enable_keyword_rules": payload.enable_keyword_rules,
+        "enable_fuzzy_vendor": payload.enable_fuzzy_vendor,
+        "duplicate_date_tolerance": payload.duplicate_date_tolerance,
+        "outlier_method": payload.outlier_method,
+        "min_group_size": max(4, payload.min_group_size),
+        "split_threshold": str(split_threshold),
+        "exempt_travel_weekend": payload.exempt_travel_weekend,
+    }
+    save_batch_metadata(db_path, batch_id, audit_params=params_dict)
+    return ReauditBatchResponse(
+        batch_id=batch_id,
+        alert_count=len(saved_alerts),
+        alerts=[AlertItem(**a) for a in saved_alerts],
+        audit_params=params_dict,
+    )
+
+
+# 单端口合体托管：若已构建 web/dist，直接由 FastAPI 托管现代 React 工作台
+_WEB_DIST_DIR = PROJECT_ROOT / "web" / "dist"
+if (_WEB_DIST_DIR / "assets").is_dir():
+    app.mount(
+        "/assets",
+        StaticFiles(directory=str(_WEB_DIST_DIR / "assets")),
+        name="web-assets",
+    )
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def serve_spa_fallback(full_path: str):
+    if full_path.startswith(("api/", "docs", "redoc", "openapi.json", "health")):
+        raise HTTPException(status_code=404, detail="Not Found")
+    index_file = _WEB_DIST_DIR / "index.html"
+    if not index_file.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="前端静态资源尚未构建，请先运行 npm run build",
+        )
+    candidate = (_WEB_DIST_DIR / full_path).resolve()
+    if (
+        full_path
+        and candidate.is_file()
+        and _WEB_DIST_DIR.resolve() in candidate.parents
+    ):
+        return FileResponse(str(candidate))
+    return FileResponse(str(index_file))

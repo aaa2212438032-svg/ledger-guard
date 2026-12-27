@@ -86,11 +86,19 @@ Copy-Item .env.example .env
   ```
   启动后可访问交互式 Swagger 文档：`http://127.0.0.1:8000/docs`
 
-- **终端 2（启动 Streamlit 财务审计工作台）**：
+- **终端 2A（启动现代 Web 前端 `web/` · 推荐）**：
+  ```powershell
+  cd web
+  npm install
+  npm run dev
+  ```
+  浏览器打开 `http://127.0.0.1:5173`，支持深松石炭黑 + 暖石纸面精工审计工作台、整行点击联动、批量复核、单层导入弹窗与内容级骨架屏。
+
+- **终端 2B（启动旧版 Streamlit 工作台 · 备选）**：
   ```powershell
   .\.venv\Scripts\python.exe -m streamlit run frontend/app.py
   ```
-  浏览器打开 `http://127.0.0.1:8501`，点击左侧 **「一键体验演示账单」** 即可体验完整审计工作台；切至 **「银企对账」** 页签点击 **「一键载入演示银行流水」** 体验多表核销；在 **「风险明细与脏数据」** 逐条复核后点击右上角 **「导出 Excel 底稿 (.xlsx)」**。
+  浏览器打开 `http://127.0.0.1:8501`。
 
 ### 4. 运行全量自动化测试
 

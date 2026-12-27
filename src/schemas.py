@@ -327,3 +327,45 @@ class ReconciliationResponse(BaseModel):
     batch_id: int
     summary: ReconciliationSummary
     items: list[ReconciliationItem]
+
+
+class BatchMetadataResponse(BaseModel):
+    """批次持久化元数据响应（刷新/切换批次不丢失）。"""
+
+    batch_id: int
+    dirty_records: list[DirtyRecordItem] = Field(default_factory=list)
+    reversal_pairs: list[ReversalPairItem] = Field(default_factory=list)
+    unmatched_reversals: list[UnmatchedReversalItem] = Field(default_factory=list)
+    skipped_procedures: list[SkippedProcedureItem] = Field(default_factory=list)
+    audit_params: dict[str, Any] = Field(default_factory=dict)
+
+
+class DeleteBatchResponse(BaseModel):
+    """删除批次响应。"""
+
+    deleted: bool
+    batch_id: int
+
+
+class ReauditBatchRequest(BaseModel):
+    """对已入库批次原地按新参数重新执行审计程序的请求。"""
+
+    split_window_days: int = 3
+    materiality_threshold: str = "500"
+    enable_timing_rules: bool = True
+    enable_keyword_rules: bool = True
+    enable_fuzzy_vendor: bool = True
+    duplicate_date_tolerance: int = 1
+    outlier_method: str = "log_iqr"
+    min_group_size: int = 5
+    split_threshold: str = "5000"
+    exempt_travel_weekend: bool = False
+
+
+class ReauditBatchResponse(BaseModel):
+    """原地重审响应。"""
+
+    batch_id: int
+    alert_count: int
+    alerts: list[AlertItem]
+    audit_params: dict[str, Any] = Field(default_factory=dict)

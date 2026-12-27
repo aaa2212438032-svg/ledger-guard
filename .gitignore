@@ -34,3 +34,8 @@ data/*.db
 Thumbs.db
 .vscode/
 .idea/
+
+# 现代 Web 前端构建产物与依赖
+web/node_modules/
+web/dist/
+web/.vite/
