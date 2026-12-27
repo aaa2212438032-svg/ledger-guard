@@ -98,6 +98,9 @@ def _init_session_state() -> None:
         "unmatched_reversals": [],
         "history_batches_cache": None,
         "report_docx_bytes": None,
+        "active_procedures": [],
+        "skipped_procedures": [],
+        "table_reconciliation": None,
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -126,6 +129,9 @@ def _apply_upload_result(
     st.session_state["dirty_records"] = upload_res.get("dirty_records", [])
     st.session_state["reversal_pairs"] = upload_res.get("reversal_pairs", [])
     st.session_state["unmatched_reversals"] = upload_res.get("unmatched_reversals", [])
+    st.session_state["active_procedures"] = upload_res.get("active_procedures", [])
+    st.session_state["skipped_procedures"] = upload_res.get("skipped_procedures", [])
+    st.session_state["table_reconciliation"] = upload_res.get("table_reconciliation")
     st.session_state["expenses"] = expenses_res.get("expenses", [])
     st.session_state["ai_report"] = None
     st.session_state["report_docx_bytes"] = None
@@ -825,6 +831,144 @@ def _render_investigation_workbench(
                 )
 
 
+@st.dialog("数据导入预览与字段确认", width="large")
+def _show_ingest_preview_dialog(
+    client: LedgerGuardAPIClient,
+    filename: str,
+    file_bytes: bytes,
+    current_params: dict[str, Any],
+) -> None:
+    try:
+        inspect_res = client.inspect_ingest_file(filename, file_bytes, file_kind="expense")
+    except APIClientError as exc:
+        st.error(exc.message)
+        return
+
+    sheets = inspect_res.get("sheets") or []
+    sheet_names = [s["name"] for s in sheets]
+    sel_sheet = inspect_res.get("selected_sheet") or (sheet_names[0] if sheet_names else "")
+    hdr_idx = int(inspect_res.get("header_row_index", 0))
+
+    c1, c2 = st.columns([1.6, 1.0])
+    with c1:
+        chosen_sheet = st.selectbox(
+            "选择工作表（Sheet）",
+            options=sheet_names or [sel_sheet],
+            index=sheet_names.index(sel_sheet) if sel_sheet in sheet_names else 0,
+            key="ing_sheet_sel",
+        )
+    with c2:
+        chosen_hdr_1 = st.number_input(
+            "表头所在行号（从 1 开始）",
+            min_value=1,
+            max_value=50,
+            value=hdr_idx + 1,
+            step=1,
+            key="ing_hdr_row",
+        )
+
+    if chosen_sheet != sel_sheet or (chosen_hdr_1 - 1) != hdr_idx:
+        try:
+            inspect_res = client.inspect_ingest_file(
+                filename,
+                file_bytes,
+                file_kind="expense",
+                sheet_name=chosen_sheet,
+                header_row_index=int(chosen_hdr_1) - 1,
+            )
+        except APIClientError as exc:
+            st.error(exc.message)
+            return
+
+    if inspect_res.get("matched_template"):
+        tpl_name = inspect_res["matched_template"].get("template_name", "")
+        st.success(f"已自动命中保存的表头模板：{tpl_name}")
+
+    t_recon = inspect_res.get("table_reconciliation") or {}
+    if t_recon.get("summary_row_count", 0) > 0:
+        src_tot = t_recon.get("source_total") or "—"
+        par_tot = t_recon.get("parsed_total") or "0.00"
+        diff_tot = t_recon.get("diff_amount") or "—"
+        st.info(
+            f"已自动剥离 {t_recon['summary_row_count']} 行汇总/页脚行｜"
+            f"原表合计：¥{src_tot}｜解析明细汇总：¥{par_tot}｜差额：¥{diff_tot}"
+        )
+
+    headers = inspect_res.get("headers") or []
+    preview_rows = inspect_res.get("preview_rows") or []
+    if preview_rows and headers:
+        padded = [r + [""] * max(0, len(headers) - len(r)) for r in preview_rows]
+        df_prev = pd.DataFrame([r[: len(headers)] for r in padded], columns=headers)
+        st.dataframe(df_prev, width="stretch", hide_index=True, height=220)
+
+    st.markdown("**字段映射确认**")
+    field_labels = {
+        "voucher_id": "凭证号",
+        "expense_date": "日期",
+        "department": "部门",
+        "category": "费用类别",
+        "vendor": "往来单位",
+        "amount": "金额（单列）",
+        "debit_amount": "借方金额（分列）",
+        "credit_amount": "贷方金额（分列）",
+        "note": "摘要/备注",
+    }
+    conf_badge = {
+        "HIGH": "已自动匹配",
+        "MEDIUM": "建议确认",
+        "LOW": "建议确认",
+        "NONE": "未提供-将跳过对应程序",
+    }
+    suggestions = inspect_res.get("mapping_suggestions") or {}
+    col_opts = [""] + [h for h in headers if h]
+    confirmed_mapping: dict[str, str] = {}
+
+    m_cols = st.columns(3, gap="small")
+    for idx_f, (fkey, flabel) in enumerate(field_labels.items()):
+        sug = suggestions.get(fkey) or {}
+        sug_col = str(sug.get("source_col") or "")
+        sug_conf = str(sug.get("confidence") or "NONE")
+        with m_cols[idx_f % 3]:
+            sel = st.selectbox(
+                f"{flabel}（{conf_badge.get(sug_conf, '未提供')}）",
+                options=col_opts,
+                index=col_opts.index(sug_col) if sug_col in col_opts else 0,
+                format_func=lambda x: x if x else "（不映射）",
+                key=f"ing_map_{fkey}_{chosen_sheet}_{chosen_hdr_1}",
+            )
+            if sel:
+                confirmed_mapping[fkey] = sel
+
+    save_tpl = st.checkbox("保存为常用表头模板", value=False, key="ing_save_tpl_chk")
+    tpl_name_input = ""
+    if save_tpl:
+        tpl_name_input = st.text_input(
+            "模板名称",
+            placeholder="例如：金蝶费用明细",
+            key="ing_tpl_name",
+        ).strip()
+
+    if st.button("确认导入并执行审计", type="primary", width="stretch", key="ing_commit_btn"):
+        try:
+            with st.spinner("正在执行万能解析、缺列降级审计与结果归档..."):
+                upload_res = client.commit_ingest_file(
+                    filename=filename,
+                    file_bytes=file_bytes,
+                    sheet_name=chosen_sheet,
+                    header_row_index=int(chosen_hdr_1) - 1,
+                    column_mapping=confirmed_mapping,
+                    save_template_name=tpl_name_input if save_tpl else "",
+                    params=current_params,
+                )
+                bid = upload_res["batch_id"]
+                summary_res = client.get_batch_summary(bid)
+                expenses_res = client.get_batch_expenses(bid)
+                _apply_upload_result(upload_res, summary_res, expenses_res, filename, file_bytes, current_params)
+            st.rerun()
+        except APIClientError as exc:
+            st.error(exc.message)
+
+
 _init_session_state()
 
 # ==============================================================================
@@ -856,10 +1000,22 @@ with st.sidebar:
     st.divider()
     st.markdown("**1. 被审计数据导入**")
     uploaded_file = st.file_uploader(
-        "上传费用明细表（.csv / .xlsx）",
-        type=["csv", "xlsx"],
+        "上传费用明细表（.csv / .xlsx / .xls / .tsv）",
+        type=["csv", "xlsx", "xlsm", "xls", "tsv", "txt"],
         label_visibility="collapsed",
     )
+    if uploaded_file is not None and backend_online:
+        if st.button("预览并确认表结构", type="secondary", width="stretch", key="open_ingest_preview_btn"):
+            _show_ingest_preview_dialog(client, uploaded_file.name, uploaded_file.getvalue(), current_params if "current_params" in locals() else {
+                "split_window_days": 3,
+                "split_threshold": 5000,
+                "materiality_threshold": 500,
+                "enable_timing_rules": True,
+                "exempt_travel_weekend": True,
+                "enable_keyword_rules": True,
+                "allow_reversals": True,
+                "enable_v32_precision": True,
+            })
     st.download_button(
         label="下载标准表头模板 (.xlsx)",
         data=build_expense_template_xlsx_bytes(),
@@ -1039,6 +1195,26 @@ with st.sidebar:
 # ==============================================================================
 if st.session_state["batch_id"] is None:
     st.markdown(render_empty_state(), unsafe_allow_html=True)
+    _ec1, _ec2, _ec3, _ec4 = st.columns([1.2, 1.35, 1.35, 1.2], gap="small")
+    with _ec2:
+        if st.button("载入样本数据", type="primary", width="stretch", disabled=not backend_online, key="hero_demo_btn"):
+            try:
+                demo_name, demo_bytes = get_demo_csv_bytes()
+                with st.spinner("正在按当前参数对样本数据执行审计程序..."):
+                    _run_audit_upload(client, demo_name, demo_bytes, current_params)
+                st.rerun()
+            except APIClientError as exc:
+                st.error(exc.message)
+    with _ec3:
+        st.download_button(
+            label="下载标准模板",
+            data=build_expense_template_xlsx_bytes(),
+            file_name="ledgerguard_expense_template.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            width="stretch",
+            key="hero_tpl_btn",
+        )
+    st.markdown('<div class="lg-empty-formats">XLSX · XLS · CSV · TSV · HTML</div>', unsafe_allow_html=True)
     st.stop()
 
 batch_id: int = st.session_state["batch_id"]
@@ -1133,7 +1309,7 @@ with head_right:
                 st.warning(exc.message)
 
 # 顶部 4 项无框极简 KPI（干净「指标名 + 核心数字」两层结构，彻底去掉多余浅灰副文）
-k1, k2, k3, k4 = st.columns([1.25, 1.25, 0.82, 0.82], gap="small")
+k1, k2, k3, k4 = st.columns([1.2, 1.2, 0.84, 0.98], gap="small")
 with k1:
     st.markdown(
         render_kpi_card(
@@ -1184,6 +1360,10 @@ tab_overview, tab_drilldown, tab_raw, tab_ai, tab_recon = st.tabs(
 # Tab 1: 审计概览
 # ==============================================================================
 with tab_overview:
+    _skipped_procs = st.session_state.get("skipped_procedures") or []
+    if _skipped_procs:
+        _skip_txt = "；".join(f"{sp.get('procedure', '')}（{sp.get('reason', '')}）" for sp in _skipped_procs)
+        st.info(f"因导入文件缺少部分非核心列，以下程序已自动跳过：{_skip_txt}")
     st.markdown("<div style='height:0.5rem;'></div>", unsafe_allow_html=True)
     row1_left, row1_right = st.columns([1.4, 1], gap="large")
     with row1_left:

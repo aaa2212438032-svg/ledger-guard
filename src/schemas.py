@@ -80,6 +80,22 @@ class UnmatchedReversalItem(BaseModel):
     note: str = ""
 
 
+class SkippedProcedureItem(BaseModel):
+    """因缺少对应列而自动跳过的审计程序说明。"""
+
+    procedure: str
+    reason: str
+
+
+class TableReconciliationInfo(BaseModel):
+    """原表合计行 vs 解析明细汇总试算核对结果。"""
+
+    source_total: str = ""
+    parsed_total: str = "0.00"
+    diff_amount: str = ""
+    summary_row_count: int = 0
+
+
 class UploadAuditResponse(BaseModel):
     """上传 CSV/Excel 并完成排查入库后的响应。"""
 
@@ -93,6 +109,27 @@ class UploadAuditResponse(BaseModel):
     alerts: list[AlertItem]
     reversal_pairs: list[ReversalPairItem] = Field(default_factory=list)
     unmatched_reversals: list[UnmatchedReversalItem] = Field(default_factory=list)
+    active_procedures: list[str] = Field(default_factory=list)
+    skipped_procedures: list[SkippedProcedureItem] = Field(default_factory=list)
+    table_reconciliation: TableReconciliationInfo | None = None
+
+
+class IngestTemplateItem(BaseModel):
+    """已保存的导入表头映射模板。"""
+
+    id: int
+    template_name: str
+    file_kind: str
+    header_signature: str
+    mapping: dict[str, str]
+    header_row_index: int = 0
+    created_at: str
+
+
+class IngestTemplatesResponse(BaseModel):
+    """导入映射模板列表响应。"""
+
+    templates: list[IngestTemplateItem]
 
 
 class BatchListItem(BaseModel):

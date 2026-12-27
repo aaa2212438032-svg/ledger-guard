@@ -65,7 +65,13 @@ def get_custom_css() -> str:
     [data-testid="stDeployButton"],
     .stAppDeployButton,
     [data-testid="stAppDeployButton"] {display: none !important;}
-    [data-testid="stAppViewContainer"] {background-color: #FFFFFF;}
+    [data-testid="stAppViewContainer"] {
+        background-color: #FCFDFE;
+        background-image:
+            linear-gradient(to right, rgba(148, 163, 184, 0.065) 1px, transparent 1px),
+            linear-gradient(to bottom, rgba(148, 163, 184, 0.055) 1px, transparent 1px);
+        background-size: 72px 72px, 100% 24px;
+    }
     header[data-testid="stHeader"] {
         background-color: transparent !important;
         height: 2rem !important;
@@ -83,10 +89,12 @@ def get_custom_css() -> str:
         padding-bottom: 2.5rem !important;
     }
 
-    /* 精致紧凑侧边栏 */
+    /* 精致紧凑侧边栏（瑞士建筑账本磨砂分栏） */
     section[data-testid="stSidebar"] {
-        background-color: #FAFBFD;
-        border-right: 1px solid #F1F5F9;
+        background-color: rgba(248, 250, 252, 0.94);
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
+        border-right: 1px solid #E2E8F0;
         width: 260px !important;
         min-width: 250px !important;
         max-width: 270px !important;
@@ -106,28 +114,42 @@ def get_custom_css() -> str:
         margin-bottom: 0.85rem;
     }
     .lg-brand-mark {
-        width: 30px;
-        height: 30px;
-        border-radius: 8px;
-        background: #0F172A;
-        color: #FFFFFF;
+        width: 34px;
+        height: 34px;
+        border-radius: 9px;
+        background: linear-gradient(145deg, #27344A 0%, #0F172A 55%, #050914 100%);
+        border: 1.5px solid #CBD5E1;
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 4px 10px -2px rgba(15, 23, 42, 0.24);
+        color: #F8FAFC;
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        font-size: 0.72rem;
-        font-weight: 800;
+        font-family: Georgia, "Times New Roman", "Songti SC", serif;
+        font-size: 0.86rem;
+        font-weight: 700;
+        letter-spacing: -0.04em;
         flex-shrink: 0;
     }
-    .lg-brand-name { font-size: 1.02rem; font-weight: 750; color: #0F172A; line-height: 1.15; }
-    .lg-brand-sub { font-size: 0.74rem; color: #64748B; margin-top: 0.1rem; }
+    .lg-brand-name {
+        font-family: Georgia, "Times New Roman", "Palatino Linotype", "Songti SC", serif;
+        font-size: 1.08rem;
+        font-weight: 700;
+        color: #0A0F1C;
+        letter-spacing: -0.02em;
+        line-height: 1.15;
+    }
+    .lg-brand-sub { font-size: 0.72rem; color: #475569; letter-spacing: 0.06em; margin-top: 0.12rem; }
 
-    /* 页头 */
+    /* 页头（高定衬线 + 钴蓝精密竖线） */
     .lg-page-title {
-        font-size: 1.65rem;
-        font-weight: 780;
-        color: #0F172A;
-        letter-spacing: -0.025em;
-        line-height: 1.2;
+        font-family: Georgia, "Times New Roman", "Palatino Linotype", "Songti SC", serif;
+        font-size: 1.58rem;
+        font-weight: 700;
+        color: #0A0F1C;
+        letter-spacing: -0.02em;
+        line-height: 1.22;
+        border-left: 3px solid #1A56FF;
+        padding-left: 0.7rem;
     }
     .lg-page-meta {
         font-size: 0.82rem;
@@ -145,26 +167,34 @@ def get_custom_css() -> str:
         margin-bottom: 0.65rem;
     }
     .lg-widget-title {
-        font-size: 1rem;
+        font-size: 0.98rem;
         font-weight: 700;
-        color: #0F172A;
+        color: #0A0F1C;
+        border-left: 2.5px solid #1A56FF;
+        padding-left: 0.52rem;
+        letter-spacing: -0.01em;
     }
     .lg-widget-sub {
         font-size: 0.82rem;
         color: #475569;
     }
 
-    /* 无框极简指标项（纯排版「指标名 + 核心数字」两层结构，无重叠） */
+    /* 瑞士银行级纯排版账本指标（去圆角盒、去粗顶条、去阴影，只留极细刻度线） */
     .lg-kpi-card {
         background: transparent;
         border: none;
-        border-right: 1px solid #ECEEF2;
+        border-right: 1px solid #E2E8F0;
+        border-bottom: 1px solid #CBD5E1;
         border-radius: 0;
-        padding: 0.25rem 0.9rem 0.25rem 0.1rem;
-        min-height: 64px;
+        padding: 0.35rem 1.1rem 0.65rem 0.15rem;
+        min-height: 70px;
         display: flex;
         flex-direction: column;
-        justify-content: center;
+        justify-content: flex-end;
+        box-shadow: none;
+    }
+    .lg-kpi-card:hover {
+        border-bottom-color: #0F172A;
     }
     .lg-kpi-head {
         display: flex;
@@ -363,55 +393,205 @@ def get_custom_css() -> str:
         font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
 
-    /* 空状态 */
-    .lg-empty-hero { padding: 3rem 1.5rem; max-width: 840px; }
-    .lg-empty-kicker { font-size: 0.76rem; font-weight: 700; color: #1A56FF; letter-spacing: 0.06em; margin-bottom: 0.5rem; }
-    .lg-empty-title { font-size: 1.95rem; font-weight: 800; color: #0F172A; letter-spacing: -0.03em; margin-bottom: 0.55rem; }
-    .lg-empty-desc { font-size: 0.94rem; color: #64748B; line-height: 1.65; max-width: 620px; }
-    .lg-steps-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.1rem; margin-top: 2rem; }
-    .lg-step-item { background-color: #F8FAFC; border: 1px solid #E5E7EB; border-radius: 12px; padding: 1.2rem; }
-    .lg-step-num { font-size: 0.74rem; font-weight: 700; color: #1A56FF; margin-bottom: 0.35rem; }
-    .lg-step-title { font-size: 0.94rem; font-weight: 700; color: #0F172A; margin-bottom: 0.25rem; }
-    .lg-step-desc { font-size: 0.8rem; color: #64748B; line-height: 1.5; }
-
-    /* 按钮 */
-    .stButton > button[kind="primary"] {
-        background-color: #0F172A !important;
-        color: #FFFFFF !important;
-        border: none !important;
-        border-radius: 8px !important;
-        font-weight: 600 !important;
-        font-size: 0.85rem !important;
-        padding: 0.5rem 1rem !important;
+    /* 空状态：方向 C — 瑞士建筑账本 × 光学玻璃折射（纯 CSS/SVG 矢量超清，零外网依赖） */
+    .lg-empty-hero {
+        position: relative;
+        min-height: 66vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        padding: 3.5rem 2rem 1.8rem 2rem;
+        border-radius: 16px;
+        overflow: hidden;
+        background-color: #FCFDFE;
+        background-image:
+            radial-gradient(ellipse 68% 64% at 50% 48%, rgba(252, 253, 254, 0.08) 0%, rgba(255, 255, 255, 0.92) 78%, #FFFFFF 100%),
+            linear-gradient(to right, rgba(148, 163, 184, 0.14) 1px, transparent 1px),
+            linear-gradient(to bottom, rgba(148, 163, 184, 0.12) 1px, transparent 1px);
+        background-size: 100% 100%, 72px 72px, 100% 18px;
     }
-    .stButton > button[kind="primary"]:hover { background-color: #1E293B !important; }
-    .stButton > button[kind="secondary"] {
-        background-color: #FFFFFF !important;
-        color: #0F172A !important;
-        border: 1px solid #E2E8F0 !important;
-        border-radius: 8px !important;
+    .lg-c-edge-left, .lg-c-edge-right {
+        position: absolute;
+        top: 50%;
+        transform: translateY(-50%);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 0.68rem;
+        letter-spacing: 0.14em;
+        color: #94A3B8;
+        pointer-events: none;
+        display: flex;
+        align-items: center;
+        gap: 0.45rem;
+    }
+    .lg-c-edge-left { left: 1.5rem; }
+    .lg-c-edge-right { right: 1.5rem; }
+    .lg-c-cross {
+        width: 11px;
+        height: 11px;
+        position: relative;
+        opacity: 0.6;
+    }
+    .lg-c-cross::before, .lg-c-cross::after {
+        content: "";
+        position: absolute;
+        background: #94A3B8;
+    }
+    .lg-c-cross::before { left: 5px; top: 0; width: 1px; height: 11px; }
+    .lg-c-cross::after { top: 5px; left: 0; width: 11px; height: 1px; }
+    .lg-c-stage {
+        position: relative;
+        width: 240px;
+        height: 148px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        margin-bottom: 1.4rem;
+    }
+    .lg-c-prism {
+        position: absolute;
+        width: 184px;
+        height: 92px;
+        border-radius: 10px;
+        transform: rotate(-28deg);
+        background: linear-gradient(135deg, rgba(255, 255, 255, 0.86) 0%, rgba(226, 232, 240, 0.34) 48%, rgba(255, 255, 255, 0.72) 100%);
+        border: 1px solid rgba(148, 163, 184, 0.38);
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
+        box-shadow:
+            inset 0 1px 0 rgba(255, 255, 255, 0.95),
+            inset 0 -1px 0 rgba(148, 163, 184, 0.25),
+            0 18px 40px -10px rgba(15, 23, 42, 0.14),
+            -10px 14px 26px -12px rgba(26, 86, 255, 0.12);
+    }
+    .lg-c-seal {
+        position: relative;
+        z-index: 2;
+        width: 84px;
+        height: 84px;
+        border-radius: 20px;
+        background: linear-gradient(145deg, #27344A 0%, #0F172A 52%, #050914 100%);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        border: 3px solid #E2E8F0;
+        box-shadow:
+            inset 0 1.5px 0 rgba(255, 255, 255, 0.22),
+            0 1px 0 rgba(15, 23, 42, 0.22),
+            0 18px 34px -8px rgba(15, 23, 42, 0.32);
+        font-family: Georgia, "Times New Roman", "Songti SC", serif;
+        color: #F8FAFC;
+        transition: transform 0.3s ease;
+    }
+    .lg-c-seal:hover { transform: translateY(-3px) scale(1.03); }
+    .lg-c-l { font-size: 2.35rem; font-weight: 700; line-height: 1; margin-right: -0.22rem; transform: translateY(-4px); }
+    .lg-c-g { font-size: 2.35rem; font-weight: 700; line-height: 1; transform: translateY(6px); opacity: 0.92; }
+    .lg-empty-title {
+        font-family: Georgia, "Times New Roman", "Palatino Linotype", "Songti SC", serif;
+        font-size: clamp(2.85rem, 4.8vw, 3.85rem);
+        font-weight: 700;
+        color: #0A0F1C;
+        letter-spacing: -0.025em;
+        line-height: 1.08;
+        margin-bottom: 0.65rem;
+    }
+    .lg-empty-sub {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.65rem;
+        font-size: 1rem;
+        font-weight: 500;
+        color: #334155;
+        letter-spacing: 0.14em;
+        margin-bottom: 0.4rem;
+    }
+    .lg-c-tick {
+        display: inline-block;
+        width: 2.5px;
+        height: 1.15em;
+        background-color: #1A56FF;
+        border-radius: 2px;
+    }
+    .lg-empty-formats {
+        font-size: 0.76rem;
+        color: #64748B;
+        letter-spacing: 0.12em;
+        text-align: center;
+        margin-top: 0.35rem;
+    }
+
+    /* 按钮（瑞士建筑锐利平直矩形，去气泡胶囊与膨胀阴影） */
+    .stButton > button[kind="primary"] {
+        background: #0A0F1C !important;
+        color: #F8FAFC !important;
+        border: 1px solid #0A0F1C !important;
+        border-radius: 4px !important;
         font-weight: 600 !important;
-        font-size: 0.85rem !important;
+        font-size: 0.83rem !important;
+        letter-spacing: 0.03em !important;
+        padding: 0.46rem 1.05rem !important;
+        box-shadow: none !important;
+        transition: background-color 0.15s ease, border-color 0.15s ease !important;
+    }
+    .stButton > button[kind="primary"]:hover {
+        background: #1E293B !important;
+        border-color: #1E293B !important;
+        transform: none !important;
+        box-shadow: none !important;
+    }
+    .stButton > button[kind="secondary"] {
+        background-color: transparent !important;
+        color: #0A0F1C !important;
+        border: 1px solid #CBD5E1 !important;
+        border-radius: 4px !important;
+        font-weight: 600 !important;
+        font-size: 0.83rem !important;
+        letter-spacing: 0.02em !important;
+        box-shadow: none !important;
+    }
+    .stButton > button[kind="secondary"]:hover {
+        border-color: #0A0F1C !important;
+        background-color: rgba(15, 23, 42, 0.03) !important;
     }
     .stDownloadButton > button {
-        background-color: #FFFFFF !important;
-        color: #0F172A !important;
+        background-color: transparent !important;
+        color: #0A0F1C !important;
         border: 1px solid #CBD5E1 !important;
-        border-radius: 8px !important;
+        border-radius: 4px !important;
         font-weight: 600 !important;
         font-size: 0.82rem !important;
+        letter-spacing: 0.02em !important;
+        box-shadow: none !important;
+    }
+    .stDownloadButton > button:hover {
+        border-color: #0A0F1C !important;
+        background-color: rgba(15, 23, 42, 0.03) !important;
     }
 
-    /* 顶栏 Tab */
+    /* 边框容器统一光学玻璃细线质感 */
+    [data-testid="stVerticalBlockBorderWrapper"] {
+        background-color: rgba(255, 255, 255, 0.92) !important;
+        border-color: #E2E8F0 !important;
+        border-radius: 12px !important;
+        box-shadow: 0 4px 18px -8px rgba(15, 23, 42, 0.08) !important;
+    }
+
+    /* 顶栏 Tab（钴蓝精密高亮） */
     button[data-baseweb="tab"] {
-        font-size: 0.9rem !important;
+        font-size: 0.88rem !important;
         font-weight: 500 !important;
         color: #64748B !important;
         padding: 0.6rem 1.05rem !important;
+        letter-spacing: 0.02em !important;
     }
     button[data-baseweb="tab"][aria-selected="true"] {
-        color: #0F172A !important;
+        color: #0A0F1C !important;
         font-weight: 700 !important;
+    }
+    [data-baseweb="tab-highlight"] {
+        background-color: #1A56FF !important;
+        height: 2px !important;
     }
 
     /* v3.5 白盒标签与 N 对 1 合并付款流向卡 */
@@ -752,33 +932,19 @@ def render_evidence_card(
 
 
 def render_empty_state() -> str:
-    """渲染极简白底引导页。"""
-    return """
-    <div class="lg-empty-hero">
-        <div class="lg-empty-kicker">LEDGERGUARD · 计算机辅助审计工作台 (CAATs)</div>
-        <div class="lg-empty-title">企业费用报销与资金流水专项内部审计平台</div>
-        <div class="lg-empty-desc">
-            依据《中国内部审计准则》辅助开展费用明细数据完整性校验、例外事项筛查、银企流水勾稽与专项内部审计报告编报。
-        </div>
-        <div class="lg-steps-grid">
-            <div class="lg-step-item">
-                <div class="lg-step-num">01 / 导入被审计数据</div>
-                <div class="lg-step-title">上传或载入样本明细</div>
-                <div class="lg-step-desc">在左侧上传企业费用明细表（.csv），或点击「载入样本数据」。</div>
-            </div>
-            <div class="lg-step-item">
-                <div class="lg-step-num">02 / 配置审计程序与重要性</div>
-                <div class="lg-step-title">设定核查期间与重要性水平</div>
-                <div class="lg-step-desc">按审计计划设置拆分审批核查期间及实际执行的重要性水平。</div>
-            </div>
-            <div class="lg-step-item">
-                <div class="lg-step-num">03 / 疑点复核、归档底稿与出具报告</div>
-                <div class="lg-step-title">记录复核结论与归档底稿</div>
-                <div class="lg-step-desc">逐项完成审计复核记录、银企对账核验，导出工作底稿并出具报告。</div>
-            </div>
-        </div>
-    </div>
-    """
+    """渲染方向 C：瑞士建筑账本 × 光学玻璃折射封面（零前导 4 空格缩进）。"""
+    return (
+        '<div class="lg-empty-hero">'
+        '<div class="lg-c-edge-left"><span class="lg-c-cross"></span><span>00.418 / AUDIT</span></div>'
+        '<div class="lg-c-edge-right"><span>REF 09-A</span><span class="lg-c-cross"></span></div>'
+        '<div class="lg-c-stage">'
+        '<div class="lg-c-prism"></div>'
+        '<div class="lg-c-seal"><span class="lg-c-l">L</span><span class="lg-c-g">G</span></div>'
+        '</div>'
+        '<div class="lg-empty-title">LedgerGuard</div>'
+        '<div class="lg-empty-sub"><span class="lg-c-tick"></span><span>内部审计作业工作台</span></div>'
+        '</div>'
+    )
 
 
 def render_consolidated_group_card(group: dict[str, Any]) -> str:

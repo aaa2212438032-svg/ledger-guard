@@ -273,3 +273,69 @@ class LedgerGuardAPIClient:
             raise APIClientError(detail, status_code=response.status_code)
 
         return response.content
+
+    def inspect_ingest_file(
+        self,
+        filename: str,
+        file_bytes: bytes,
+        file_kind: str = "expense",
+        sheet_name: str | None = None,
+        header_row_index: int | None = None,
+    ) -> dict[str, Any]:
+        """探测多格式账表结构并返回 Sheet 列表、字段自动映射与表内合计试算。"""
+        params: dict[str, Any] = {"file_kind": file_kind}
+        if sheet_name:
+            params["sheet_name"] = sheet_name
+        if header_row_index is not None:
+            params["header_row_index"] = int(header_row_index)
+        return self._request(
+            "POST",
+            "/api/v1/ingest/inspect",
+            timeout=30.0,
+            files={"file": (filename, file_bytes, _guess_upload_mime(filename))},
+            params=params,
+        )
+
+    def commit_ingest_file(
+        self,
+        filename: str,
+        file_bytes: bytes,
+        sheet_name: str,
+        header_row_index: int,
+        column_mapping: dict[str, str],
+        save_template_name: str = "",
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """按确认的字段映射提交万能导入并执行审计程序。"""
+        import json as _json
+
+        p = params or {}
+        form_data: dict[str, str] = {
+            "sheet_name": sheet_name,
+            "header_row_index": str(int(header_row_index)),
+            "column_mapping_json": _json.dumps(column_mapping, ensure_ascii=False),
+            "save_template_name": save_template_name,
+            "split_window_days": str(int(p.get("split_window_days", 3))),
+            "split_threshold": str(p.get("split_threshold", 5000)),
+            "materiality_threshold": str(p.get("materiality_threshold", 500)),
+            "enable_timing_rules": "true" if p.get("enable_timing_rules", True) else "false",
+            "exempt_travel_weekend": "true" if p.get("exempt_travel_weekend", True) else "false",
+            "enable_keyword_rules": "true" if p.get("enable_keyword_rules", True) else "false",
+            "allow_reversals": "true" if p.get("allow_reversals", True) else "false",
+            "enable_fuzzy_vendor": "true" if p.get("enable_v32_precision", True) else "false",
+            "duplicate_date_tolerance": "1" if p.get("enable_v32_precision", True) else "0",
+            "outlier_method": "log_iqr" if p.get("enable_v32_precision", True) else "iqr",
+            "min_group_size": "10" if p.get("enable_v32_precision", True) else "4",
+        }
+        return self._request(
+            "POST",
+            "/api/v1/ingest/commit",
+            timeout=45.0,
+            files={"file": (filename, file_bytes, _guess_upload_mime(filename))},
+            data=form_data,
+        )
+
+    def list_ingest_templates(self, file_kind: str | None = None) -> dict[str, Any]:
+        """查询已保存的表头导入映射模板列表。"""
+        params = {"file_kind": file_kind} if file_kind else None
+        return self._request("GET", "/api/v1/ingest/templates", timeout=10.0, params=params)

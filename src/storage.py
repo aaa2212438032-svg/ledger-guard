@@ -133,6 +133,16 @@ def init_db(db_path: str | Path) -> None:
                     FOREIGN KEY (expense_id) REFERENCES expenses(id),
                     FOREIGN KEY (bank_statement_id) REFERENCES bank_statements(id)
                 );
+
+                CREATE TABLE IF NOT EXISTS import_templates (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    template_name TEXT NOT NULL,
+                    file_kind TEXT NOT NULL,
+                    header_signature TEXT NOT NULL,
+                    mapping_json TEXT NOT NULL,
+                    header_row_index INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             # 幂等无损增量迁移：兼容 v0.2-v2.2 老库中尚未包含复核字段的 audit_alerts 表
@@ -735,5 +745,117 @@ def list_batches(
             }
             for r in rows
         ]
+    finally:
+        conn.close()
+
+
+def save_import_template(
+    db_path: str | Path,
+    template_name: str,
+    file_kind: str,
+    header_signature: str,
+    mapping: dict[str, str],
+    header_row_index: int = 0,
+) -> dict[str, Any]:
+    """保存或更新表头导入映射模板（供后续同格式账表自动复用）。"""
+    clean_name = str(template_name or "").strip()
+    if not clean_name:
+        raise ValueError("模板名称不能为空")
+    if file_kind not in ("expense", "bank"):
+        raise ValueError("file_kind 仅支持 'expense' 或 'bank'")
+
+    conn = get_connection(db_path)
+    now_iso = _utc_now_iso()
+    try:
+        with conn:
+            cur = conn.execute(
+                """
+                INSERT INTO import_templates (
+                    template_name, file_kind, header_signature, mapping_json, header_row_index, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    clean_name,
+                    file_kind,
+                    str(header_signature),
+                    json.dumps(mapping, ensure_ascii=False),
+                    int(header_row_index),
+                    now_iso,
+                ),
+            )
+            tpl_id = int(cur.lastrowid)
+        return {
+            "id": tpl_id,
+            "template_name": clean_name,
+            "file_kind": file_kind,
+            "header_signature": str(header_signature),
+            "mapping": dict(mapping),
+            "header_row_index": int(header_row_index),
+            "created_at": now_iso,
+        }
+    finally:
+        conn.close()
+
+
+def list_import_templates(
+    db_path: str | Path,
+    file_kind: str | None = None,
+) -> list[dict[str, Any]]:
+    """查询已保存的导入映射模板列表。"""
+    conn = get_connection(db_path)
+    try:
+        if file_kind in ("expense", "bank"):
+            rows = conn.execute(
+                "SELECT * FROM import_templates WHERE file_kind = ? ORDER BY id DESC;",
+                (file_kind,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM import_templates ORDER BY id DESC;"
+            ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "template_name": str(r["template_name"]),
+                "file_kind": str(r["file_kind"]),
+                "header_signature": str(r["header_signature"]),
+                "mapping": json.loads(r["mapping_json"]) if r["mapping_json"] else {},
+                "header_row_index": int(r["header_row_index"]),
+                "created_at": str(r["created_at"]),
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def find_import_template_by_signature(
+    db_path: str | Path,
+    file_kind: str,
+    header_signature: str,
+) -> dict[str, Any] | None:
+    """按文件类型与表头签名查找最新匹配的导入模板。"""
+    conn = get_connection(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT * FROM import_templates
+            WHERE file_kind = ? AND header_signature = ?
+            ORDER BY id DESC
+            LIMIT 1;
+            """,
+            (file_kind, str(header_signature)),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": int(row["id"]),
+            "template_name": str(row["template_name"]),
+            "file_kind": str(row["file_kind"]),
+            "header_signature": str(row["header_signature"]),
+            "mapping": json.loads(row["mapping_json"]) if row["mapping_json"] else {},
+            "header_row_index": int(row["header_row_index"]),
+            "created_at": str(row["created_at"]),
+        }
     finally:
         conn.close()
