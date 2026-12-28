@@ -88,20 +88,44 @@ def _extract_alert_risk_label(alert: dict[str, Any]) -> str:
     return _RULE_DISPLAY.get(str(alert.get("rule_name") or ""), ("例外事项", "中风险"))[1]
 
 
+def _extract_alert_row_numbers(alert: dict[str, Any]) -> list[int]:
+    details = alert.get("details") or {}
+    out: list[int] = []
+    if isinstance(details.get("row_numbers"), list):
+        for r in details["row_numbers"]:
+            try:
+                out.append(int(r))
+            except (TypeError, ValueError):
+                pass
+    elif details.get("row_number") is not None:
+        try:
+            out.append(int(details["row_number"]))
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
 def _collect_rows_by_department(
     alerts: list[dict[str, Any]],
     expenses: list[dict[str, Any]],
     include_excluded: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
-    """按部门严格聚合待问询凭证行（每个部门独立列表，同凭证多条告警合并关注点，绝不跨部门混入）。"""
-    exp_by_vid: dict[str, dict[str, Any]] = {}
+    """按部门严格聚合待问询分录行（支持一证多行分录不覆盖，同一分录多条告警合并关注点，绝不跨部门混入）。"""
+    exp_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    exp_list_by_vid: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for e in expenses:
         vid = str(e.get("voucher_id") or "").strip()
-        if vid:
-            exp_by_vid[vid] = e
+        if not vid:
+            continue
+        exp_list_by_vid[vid].append(e)
+        if e.get("row_number") is not None:
+            try:
+                exp_by_key[(vid, int(e["row_number"]))] = e
+            except (TypeError, ValueError):
+                pass
 
-    # 按 (department, voucher_id) 聚合，防止同一张凭证在同一部门问询单中重复出现多行
-    grouped: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    # 按 (department, (voucher_id, row_number)) 聚合：同一分录多条告警合并，同凭证不同分录各自保留
+    grouped: dict[str, dict[tuple[str, int], dict[str, Any]]] = defaultdict(dict)
 
     for alert in alerts:
         status = str(alert.get("review_status") or "PENDING")
@@ -113,11 +137,43 @@ def _collect_rows_by_department(
         risk_label = _extract_alert_risk_label(alert)
         summary_text = str(alert.get("summary") or "").strip()
         concern = f"[{rule_label}] {summary_text}" if summary_text else rule_label
-        vouchers = _extract_alert_vouchers(alert)
+        raw_vouchers = _extract_alert_vouchers(alert)
+        raw_rows = _extract_alert_row_numbers(alert)
         details = alert.get("details") or {}
 
-        for vid in vouchers:
-            exp = exp_by_vid.get(vid)
+        # 将告警解析到对应的具体分录行列表
+        resolved_entries: list[tuple[str, dict[str, Any] | None]] = []
+        if raw_vouchers and raw_rows and len(raw_vouchers) == len(raw_rows):
+            for vid, rn in zip(raw_vouchers, raw_rows):
+                hit = exp_by_key.get((vid, rn))
+                if hit is not None:
+                    resolved_entries.append((vid, hit))
+                elif exp_list_by_vid.get(vid):
+                    for item in exp_list_by_vid[vid]:
+                        resolved_entries.append((vid, item))
+                else:
+                    resolved_entries.append((vid, None))
+        elif raw_vouchers and raw_rows:
+            rset = set(raw_rows)
+            for vid in dict.fromkeys(raw_vouchers):
+                exact = [it for it in exp_list_by_vid.get(vid, ()) if int(it.get("row_number", -1)) in rset]
+                if exact:
+                    for item in exact:
+                        resolved_entries.append((vid, item))
+                elif exp_list_by_vid.get(vid):
+                    for item in exp_list_by_vid[vid]:
+                        resolved_entries.append((vid, item))
+                else:
+                    resolved_entries.append((vid, None))
+        else:
+            for vid in dict.fromkeys(raw_vouchers):
+                if exp_list_by_vid.get(vid):
+                    for item in exp_list_by_vid[vid]:
+                        resolved_entries.append((vid, item))
+                else:
+                    resolved_entries.append((vid, None))
+
+        for vid, exp in resolved_entries:
             if exp is not None:
                 dept = str(exp.get("department") or "未分配部门").strip() or "未分配部门"
                 row_num = int(exp.get("row_number", 0))
@@ -136,9 +192,10 @@ def _collect_rows_by_department(
                 amount = _to_dec(details.get("amount", "0.00"))
                 note = str(details.get("note") or "")
 
-            existing = grouped[dept].get(vid)
+            entry_key = (vid, row_num)
+            existing = grouped[dept].get(entry_key)
             if existing is None:
-                grouped[dept][vid] = {
+                grouped[dept][entry_key] = {
                     "voucher_id": vid,
                     "row_number": row_num,
                     "expense_date": exp_date,
@@ -160,8 +217,8 @@ def _collect_rows_by_department(
                     existing["review_status"] = "CONFIRMED"
 
     result: dict[str, list[dict[str, Any]]] = {}
-    for dept, vid_map in grouped.items():
-        rows = list(vid_map.values())
+    for dept, key_map in grouped.items():
+        rows = list(key_map.values())
         rows.sort(key=lambda r: (0 if r["risk_level"] == "高风险" else 1, -r["amount"], r["row_number"]))
         result[dept] = rows
     return result

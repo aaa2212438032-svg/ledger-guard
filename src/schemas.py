@@ -155,6 +155,9 @@ class BatchListItem(BaseModel):
     dirty_rows: int
     alert_count: int
     reviewed_count: int
+    is_archived: bool = False
+    archived_at: str = ""
+    archive_reason: str = ""
 
 
 class BatchListResponse(BaseModel):
@@ -315,6 +318,7 @@ class ReconciliationSummary(BaseModel):
     dirty_bank_rows: int = 0
     consolidated_group_count: int = 0
     fee_adjusted_count: int = 0
+    tax_adjusted_count: int = 0
 
 
 class ReconciliationItem(BaseModel):
@@ -361,6 +365,41 @@ class DeleteBatchResponse(BaseModel):
 
     deleted: bool
     batch_id: int
+
+
+class BatchArchiveRequest(BaseModel):
+    """软归档或恢复历史批次请求。"""
+
+    operator: str = ""
+    reason: str = ""
+
+
+class BatchArchiveResponse(BaseModel):
+    """软归档或恢复历史批次响应。"""
+
+    batch_id: int
+    is_archived: bool
+    archived_at: str = ""
+    archived_by: str = ""
+    archive_reason: str = ""
+
+
+class BatchAuditLogItem(BaseModel):
+    """批次生命周期不可变留痕记录。"""
+
+    id: int
+    batch_id: int
+    source_file: str
+    action: str
+    operator: str
+    reason: str
+    created_at: str
+
+
+class BatchAuditLogsResponse(BaseModel):
+    """批次操作留痕列表响应。"""
+
+    logs: list[BatchAuditLogItem]
 
 
 class ReauditBatchRequest(BaseModel):

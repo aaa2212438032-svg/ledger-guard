@@ -1,29 +1,22 @@
 # LedgerGuard（账本守卫）
 
 [![CI](https://github.com/aaa2212438032-svg/ledger-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/aaa2212438032-svg/ledger-guard/actions/workflows/ci.yml)
-![Release](https://img.shields.io/badge/Release-v3.8-1A56FF)
-![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Release](https://img.shields.io/badge/Release-v4.4-0057FF)
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.168-009688?logo=fastapi&logoColor=white)
-![Streamlit](https://img.shields.io/badge/Streamlit-1.69-FF4B4B?logo=streamlit&logoColor=white)
+![React + TypeScript](https://img.shields.io/badge/React%2019%20%2B%20TypeScript-Vite%206-0057FF?logo=react&logoColor=white)
+![Tests](https://img.shields.io/badge/Offline%20Tests-130%20Passed-059669)
 ![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B.svg)
 
-> **确定性优先的财报与经营流水异常排查引擎** —— 覆盖“清洗隔离 → 5 大反舞弊规则 → 银企 1 对 1 交叉印证 → 人工复核留痕 → 4 页签 Excel 审计底稿 → 可溯源 AI 简报”全链路审计闭环。
-
----
-
-## 演示预览
-
-![LedgerGuard Demo](docs/assets/demo.gif)
-
-> 提示：演示动图占位已预埋在 `docs/assets/demo.gif`，录屏放入后即可自动渲染；也可直接双击 `docs/preview.html` 离线预览静态界面。
+> **确定性优先的企业费用与资金流水内部审计工作台（CAATs）** —— 覆盖「多格式万能账表导入与表内试算 → 6 大反舞弊与异常测试规则 → 银企 N 对 1 与增值税价税合计交叉核销 → 人工复核与不可变留痕 → 分部门审计问询单 / 4 页签 Excel 底稿 / Word 专项报告导出 → 审计级软归档」全流程。
 
 ---
 
 ## 为什么做这个项目？
 
-- **人工抽查效率低、噪音大**：面对成百上千行报销流水，Excel 肉眼核对难以稳定识别跨日拆单避审、周末/期末突击报销、摘要敏感红旗词及类别内大额尖峰。
-- **单表审计存在盲区**：仅看企业内部报销表无法发现“虚构报销未实际付款（有账无银）”或“账外私户转款（有银无账）”，必须引入外部银行对账单做 1 对 1 交叉核销。
-- **纯大模型直接算账存在“算术幻觉”**：把原始账本直接丢给 LLM 极易出现加总错误或虚构凭证号。LedgerGuard 坚持 **“确定性规则算账 + 可溯源 AI 翻译”** 混合架构——所有金额核算、统计检验、银企核销与证据提取由 Python/SQL 确定性完成，大模型仅负责把结构化 JSON 翻译为管理层中文简报并强制标注凭证号与行号。
+- **真实财务表格格式高度杂乱**：一线审计员拿到的往往是多 Sheet `.xlsx`、老版 `.xls`、OA/网银导出的 HTML 伪装 `.xls`、GB18030 制表符 `.tsv`，夹杂横向合并标题栏、装饰抬头、小计/合计行、会计括号负数、借贷分列及一证多行分录。LedgerGuard 通过魔数探测、合并单元格展开、表头智能定位、合计行剥离试算与列映射模板复用，5 秒完成核对导入。
+- **单表检查存在盲区，传统 1 对 1 对账误报高**：企业实务中普遍存在「出纳合并付款（N 对 1）」、「一般纳税人不含税入账 vs 含税银行付款（1%/3%/6%/9%/13% 增值税）」以及跨行小额手续费尾差。传统 1 对 1 精确对账会制造大量假差异。
+- **纯大模型直接算账存在数据泄露与数值编造风险**：LedgerGuard 坚持 **「Python/SQL 确定性核算 + 三层脱敏/纯离线报告生成 + 后置事实核验」** 架构——所有金额计算（全链路 `Decimal` 与整数分）、分录级去重汇总、规则检测与银企勾稽均由确定性代码完成；即使启用外部大模型润色，也强制执行实体代号替换、阻断原始摘要文本外发，并在生成后逐项核验凭证号、行号与金额。
 
 ---
 
@@ -31,35 +24,37 @@
 
 ```mermaid
 flowchart LR
-    UI["Streamlit 极简白底审计工作台\n(5 大视图 · frontend/app.py)"] -- "HTTP REST API (httpx)" --> API["FastAPI 路由与依赖注入\n(src/api.py + schemas.py)"]
-    API --> CLEAN["清洗隔离层\n(src/cleaner.py)"]
-    CLEAN --> RULES["5 大确定性规则引擎\n(src/rules.py)"]
-    API --> RECON["银企 1 对 1 对账引擎\n(src/reconciler.py)"]
-    RULES --> DB["SQLite 5 表持久化\n(src/storage.py · INTEGER 分 + LEFT JOIN)"]
+    WEB["React + TypeScript 审计工作台\n(web/ · 5 大视图 + 分页渲染 + 单层弹窗)"] -- "HTTP REST API" --> API["FastAPI 后端与静态托管\n(src/api.py + schemas.py)"]
+    API --> INGEST["万能账表解析与清洗\n(universal_ingest.py + cleaner.py)"]
+    INGEST --> RULES["确定性规则引擎\n(rules.py + normalizer.py + rule_registry.py)"]
+    API --> RECON["银企多层核销引擎\n(reconciler.py · VAT 价税 + N对1 + 手续费)"]
+    RULES --> DB["SQLite WAL 持久化\n(storage.py · 整数分 + 软归档 + 只追加留痕)"]
     RECON --> DB
-    DB --> WP["4 页签 Excel 审计底稿\n(src/workpaper.py · BytesIO)"]
-    DB --> LLM["可溯源大模型报告层\n(src/reporter.py + llm_client.py)"]
-    WP -- ".xlsx 二进制流" --> UI
-    LLM -- "简报 + evidence_refs" --> UI
+    DB --> EXPORT["底稿与问询单导出\n(workpaper.py + exporter.py + report_docx.py)"]
+    DB --> REPORT["结构化内部审计报告层\n(audit_report_builder.py + privacy.py + fact_verifier.py)"]
+    EXPORT -- ".xlsx / .zip / .docx" --> WEB
+    REPORT -- "离线标准报告 / 脱敏润色 + 事实核验" --> WEB
 ```
 
 ---
 
-## 核心工程亮点与技术取舍
+## 核心工程能力与实务特性
 
-| 维度 | 工程实践与取舍 | 解决的关键问题 |
+| 领域 | 核心实现 | 解决的业务与工程痛点 |
 | :--- | :--- | :--- |
-| **金融精度与去重口径** | 内存全链路 `Decimal` + SQLite 整数分（`amount_cents`）存储；涉险金额按 `voucher_id` 去重汇总；API 返回精确字符串 | 消除 `float` 精度漂移，防止同一凭证触发多条规则时重复计入风险敞口 |
-| **5 大反舞弊规则 + 降噪** | 重复报销、滑动窗口跨日拆单（1–30 天）、按类别 IQR 四分位距大额尖峰、周末/月末突击检测、摘要敏感红旗词 + 重要性水平门槛过滤 | 抵抗极端假账的掩蔽效应，一键过滤低额统计噪音，突出高危真舞弊 |
-| **银企 1 对 1 交叉印证** | 两轮核销（凭证号强匹配 → `(对手方, amount_cents)` 哈希分桶 + T+N 日期容差最小差匹配）+ 原生 SQL `LEFT JOIN` + 财务勾稽恒等式自检 | 识别有账无银、有银无账与金额不符，防止重复报销被单笔银行付款同时核销 |
-| **无损迁移与底稿闭环** | `PRAGMA table_info` + `ALTER TABLE` 幂等增量迁移；`PATCH` 复核留痕；`openpyxl` + `BytesIO` 零落盘生成 4 页签 `.xlsx` 审计底稿 | 兼容老版本 SQLite 数据零丢失，打通“自动排查 → 人工复核 → 底稿归档”闭环 |
-| **安全防御与零费用 CI** | 全量 `?` 参数化 SQL、`PRAGMA foreign_keys = ON`、前端全量 `html.escape()` 防 XSS、`FakeLLMClient` + `MockTransport` + 源码级零 `import src` 守卫 + GitHub Actions CI | **110 项**离线测试秒级跑绿，零外网依赖、零 Token 成本、真正前后端分离 |
+| **万能账表导入（v3.9）** | 魔数识别 `.xlsx/.xls/HTML伪装xls/.csv/.tsv`；合并单元格展开；横向通栏跳过与表头定位；小计/合计行剥离试算；借贷分列与会计括号负数归一化；模板签名自动复用 | 真实混沌财务表零预处理直接导入，且缺非核心列时自动降级分析并明示跳过程序 |
+| **会计实务真实性（v3.8 / v4.4）** | **一证多行分录**按 `(voucher_id, row_number)` 精确汇总不覆盖；红字冲销 1 对 1 自动对冲；分科目审批权限线；差旅周末豁免；长期白名单往来单位与自定义敏感词库 | 贴合用友/金蝶多行凭证与企业真实授权矩阵，大幅压低机械规则误报 |
+| **高精准单表规则（v2.1 / v3.2 / v4.3）** | 往来单位实体归一化聚类（并查集）查重与跨日拆单、卡线报销频次防误报检测、右偏对数 IQR（`log_iqr`）+ 小样本保护、非工作日及月末截止期测试、摘要敏感词检查 | 同一套 `seed=42` 评测集下，单表审计综合 F1 从 **72.3% → 98.3%** |
+| **银企多层交叉核销（v2.2 / v3.3 / v4.4）** | 5 层严格核销：凭证号强匹配 → 1 对 1 容差精确匹配 → 小额手续费尾差 → **增值税价税合计（1%/3%/6%/9%/13%）** → 剪枝 DFS **N 对 1 合并付款核销** + 双边试算恒等式校验 | 兼容一般纳税人不含税入账、合并转账与手续费尾差，核销全程保持 `is_balanced = True` |
+| **合规报告与隐私保护（v3.4 / v3.6 / v4.3）** | 确定性构建结构化审计发现、量化评级积分与整改计划表；支持 **纯离线标准模板 / 云端三层脱敏（阻断摘要外发）/ 本地私有模型** 三模式；后置凭证号/行号/金额确定性核验 | 无 API Key 即可产出完整正式报告；外发零真实单位名、零原始摘要、零数值偏差 |
+| **底稿导出与审计治理（v2.3 / v4.3 / v4.4）** | 4 页签 Excel 底稿、Word（`.docx`）正式报告、按部门严格数据隔离的《审计问询单》（单部门 `.xlsx` / 全部门 `.zip` + Excel 公式注入防御）；只追加 `review_logs` & `batch_audit_logs`；审计级**软归档与归档箱恢复**；SQLite **WAL 并发模式** | 杜绝物理误删底稿、防止跨部门泄密与表格公式注入，满足内审不可篡改留痕要求 |
+| **前端体验与万行性能（v4.0–v4.4）** | 亮蓝轻盈现代工作台（React 19 + TypeScript + Tailwind + Recharts）；前后端单端口托管（`start.bat`）；全列表分页渲染（万行压力测试 DOM 节点压降 **99%**）；双任务 CI（Python `pytest` + Node `npm run build`） | 万行混沌账表流畅交互无卡顿，杜绝“后端绿但前端编译失败”的 CI 盲区 |
 
 ---
 
-## 5 分钟快速启动指南
+## 快速启动指南
 
-### 1. 克隆仓库并准备虚拟环境
+### 1. 克隆仓库并安装依赖
 
 ```powershell
 git clone https://github.com/aaa2212438032-svg/ledger-guard.git
@@ -68,6 +63,11 @@ cd ledger-guard
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+
+cd web
+npm ci
+npm run build
+cd ..
 ```
 
 ### 2. 配置环境变量（可选）
@@ -76,81 +76,68 @@ pip install -r requirements.txt
 Copy-Item .env.example .env
 ```
 
-> 说明：编辑 `.env` 填入 `LLM_API_KEY`（默认兼容 DeepSeek）即可启用 AI 风险简报功能。**不配置 Key 也能正常使用全部清洗、5 大规则排查、银企对账、人工复核、Excel 底稿导出以及全量离线测试**（调报告接口时会礼貌返回 HTTP `503` 提示）。
+> 说明：**不配置任何 API Key 也可 100% 正常使用全部功能**（包括纯离线标准内部审计报告生成与 Word/Excel 导出）。如需启用脱敏后大模型润色或接入本地私有模型（如 Ollama/vLLM），在 `.env` 中配置 `LLM_API_KEY` 或 `LOCAL_LLM_BASE_URL` 即可。
 
-### 3. 双终端启动前后端服务
+### 3. 启动服务
 
-- **终端 1（启动 FastAPI 后端）**：
+- **方式 A（推荐 · Windows 单端口启动）**：
+  直接双击仓库根目录的 [`start.bat`](start.bat)，或运行：
   ```powershell
-  .\.venv\Scripts\python.exe -m uvicorn src.api:app --reload
+  .\.venv\Scripts\python.exe -m uvicorn src.api:app --host 127.0.0.1 --port 8000
   ```
-  启动后可访问交互式 Swagger 文档：`http://127.0.0.1:8000/docs`
+  浏览器访问 `http://127.0.0.1:8000` 即可使用现代 Web 工作台；接口文档位于 `http://127.0.0.1:8000/docs`。
 
-- **终端 2A（启动现代 Web 前端 `web/` · 推荐）**：
-  ```powershell
-  cd web
-  npm install
-  npm run dev
-  ```
-  浏览器打开 `http://127.0.0.1:5173`，支持深松石炭黑 + 暖石纸面精工审计工作台、整行点击联动、批量复核、单层导入弹窗与内容级骨架屏。
+- **方式 B（前后端热重载开发模式）**：
+  - 终端 1：`.\.venv\Scripts\python.exe -m uvicorn src.api:app --reload`
+  - 终端 2：`cd web && npm run dev`（访问 `http://127.0.0.1:5173`）
 
-- **终端 2B（启动旧版 Streamlit 工作台 · 备选）**：
-  ```powershell
-  .\.venv\Scripts\python.exe -m streamlit run frontend/app.py
-  ```
-  浏览器打开 `http://127.0.0.1:8501`。
-
-### 4. 运行全量自动化测试
+### 4. 运行全量自动化测试与前端校验
 
 ```powershell
+# 全量 130 项离线自动化测试（零外网、零 Token 成本、tmp_path 隔离）
 .\.venv\Scripts\python.exe -m pytest -v
-```
 
-当前共 **110 项** 离线自动化测试，覆盖 v0.1–v3.8 全链路（清洗查重、中文表头 `.xlsx` 上传与标准模板、红字冲销 1 对 1 自动对冲、可调审批线、差旅周末豁免、SQLite 多表存储与历史批次列表、银企 N 对 1 核销与手续费尾差、结构化内部审计报告、确定性事实核查、Word `.docx` 与 4 页签 Excel 底稿双导出，以及前端客户端/XSS/架构守卫）。
+# 前端 TypeScript 类型检查与生产构建
+cd web
+npm run build
+```
 
 ---
 
-## 定量评测基准（`seed=42` 实测）
+## 定量评测与万行压力测试实测
 
-基于 `benchmarks/reports/v34_full_summary.md` 的离线标注评测数据集：
+### 1. 标注基准集精准度对比（`benchmarks/reports/v34_full_summary.md`，`seed=42`）
 
-| 评测维度 | v2.0 基线 F1 | v3.x 升级后 F1 | 提升幅度 |
+| 评测维度 | v2.0 基线 F1 | 升级后 F1 | 提升幅度 |
 | :--- | ---: | ---: | ---: |
 | **单表审计总体（凭证级）** | 72.3% | **98.3%** | **+26.0pp** |
 | **规则 1：重复报销** | 63.2% | **100.0%** | **+36.8pp** |
-| **规则 2：同日/跨日拆单** | 55.6% | **94.1%** | **+38.6pp** |
+| **规则 2：同日 / 跨日拆单** | 55.6% | **94.1%** | **+38.6pp** |
 | **规则 3：大额异常波动（`IQR → log_iqr`）** | 41.4% | **100.0%** | **+58.6pp** |
-| **银企对账差异检测（含 N 对 1 合并与手续费容差）** | 50.0% | **100.0%** | **+50.0pp** |
-| **AI 报告确定性事实核查对抗样本拦截率** | — | **10 / 10 (100.0%)** | **0 / 2 正常误杀** |
+| **银企对账差异检测（N 对 1 + 手续费容差）** | 50.0% | **100.0%** | **+50.0pp** |
+| **报告后置事实核验对抗样本拦截率** | — | **10 / 10 (100.0%)** | **0 / 2 正常误杀** |
+
+### 2. 万行混沌账表压力测试实测（`scripts/run_chaos_stress_benchmark.py`）
+
+- 模拟输入：10,000+ 行多 Sheet 混沌 `.xlsx`（含横向合并大标题、空行、小计/合计行、括号负数、借贷分列、编码与脏行混合）+ 配套银行流水。
+- 全链路后端导入 + 规则排查 + 银企核销 + 底稿/问询单/报告生成稳定通过，财务勾稽恒等式 `is_balanced = True`；前端明细账与银企对账引入分页后，DOM 节点数从 **130,000+ 降至 ~1,200**（下降 **99%**）。
 
 ---
 
-## API 接口总览（共 12 个）
+## 核心 API 接口总览
 
-| 方法 | 路径 | 说明 |
+| 分组 | 方法与路径 | 说明 |
 | :--- | :--- | :--- |
-| `GET` | `/health` | 健康检查，返回服务状态与版本号 |
-| `GET` | `/api/v1/batches` | 按时间降序返回历史审计批次列表（含告警数与已复核数） |
-| `POST` | `/api/v1/audit/upload` | 上传 `.csv` / `.xlsx` 报销流水（自动识别常见中文财务表头），支持红字冲销对冲、可调审批线、差旅周末豁免与稳健统计开关 |
-| `GET` | `/api/v1/batches/{batch_id}/summary` | 通过 SQLite SQL 聚合查询指定批次各部门报销笔数与总金额 |
-| `GET` | `/api/v1/batches/{batch_id}/alerts` | 查询指定批次落库的全部审计告警（含人工复核状态、复核人与时间戳） |
-| `GET` | `/api/v1/batches/{batch_id}/expenses` | 查询指定批次全部有效样本明细 |
-| `POST` | `/api/v1/batches/{batch_id}/report` | 先查库校验（不存在返回 `404`），再以受控 JSON 槽位生成结构化专项内部审计报告并执行确定性事实核查 |
-| `POST` | `/api/v1/reports/export-docx` | 无状态导出正式 Word（`.docx`）专项内部审计报告，不重复调用大模型 |
-| `POST` | `/api/v1/batches/{batch_id}/reconcile` | 上传外部银行对账单 `.csv` / `.xlsx`（自动识别中文网银表头），执行 4 轮分层核销并幂等落库 |
-| `GET` | `/api/v1/batches/{batch_id}/reconciliation` | 通过原生 SQL `LEFT JOIN` 查询指定批次的银企对账汇总与逐条明细 |
-| `PATCH` | `/api/v1/alerts/{alert_id}/review` | 更新单条告警的人工复核状态（`PENDING`/`CONFIRMED`/`FALSE_POSITIVE`）、复核人与核查说明 |
-| `GET` | `/api/v1/batches/{batch_id}/workpaper` | 内存生成并导出指定批次的 4 页签标准 Excel 审计底稿（`.xlsx`） |
-
----
-
-## 适用边界与生产演进思路
-
-- **当前定位**：面向中小企业财务团队或专项费用核查的轻量化计算机辅助审计工作台（CAATs）。银企对账聚焦于报销专户或筛选后的付款流水；系统输出结果作为审计线索辅助人工判断，不替代原始发票真伪查验、合同审查及线下实质性访谈。
-- **后续演进方向（面向集团级多账套场景）**：
-  1. 接入多用户账号体系、RBAC 角色权限（制单/主审/复核经理）与不可篡改审计日志；
-  2. 原始明细表与复核队列升级为服务端分页与异步队列，支撑十万级以上流水；
-  3. 增加 ERP 导出模板自定义字段映射，以及更完整的关联方与供应商穿透核查规则。
+| **系统状态** | `GET /health` | 服务健康检查 |
+| **万能导入** | `POST /api/v1/ingest/inspect`、`POST /api/v1/ingest/commit`、`GET /api/v1/ingest/templates` | 多格式探测、表头/列映射预览、表内合计试算、确认导入与模板复用 |
+| **上传与重审** | `POST /api/v1/audit/upload`、`POST /api/v1/batches/{id}/reaudit`、`POST /api/v1/batches/{id}/rerun-rules` | 标准上传、原地调参重审、规则变更后原地重算 |
+| **批次查询与治理** | `GET /api/v1/batches`、`GET /api/v1/batches/{id}/{summary,alerts,expenses,metadata}` | 历史批次（支持 `include_archived`）、部门汇总、疑点、流水与持久化元数据 |
+| **软归档与留痕** | `POST /api/v1/batches/{id}/{archive,restore}`、`GET /api/v1/batches/{id}/audit-logs`、`GET /api/v1/audit-logs/batches` | 审计级软归档、归档箱恢复与只追加批次生命周期留痕 |
+| **银企对账** | `POST /api/v1/batches/{id}/reconcile`、`GET /api/v1/batches/{id}/reconciliation` | 支持 `.csv/.tsv/.xlsx/.xls`，含 N 对 1 合并核销、手续费容差与增值税价税合计匹配 |
+| **复核与历史溯源** | `PATCH /api/v1/alerts/{id}/review`、`GET /api/v1/alerts/{id}/logs`、`GET /api/v1/vendors/history` | 人工复核处置、只追加复核轨迹与跨批次往来单位历史风险统计 |
+| **企业规则配置** | `GET/PUT/DELETE /api/v1/rules/category-thresholds`、`.../whitelist`、`.../keywords` | 分科目审批权限线、长期白名单往来单位与自定义敏感词库管理 |
+| **底稿与问询单** | `GET /api/v1/batches/{id}/workpaper`、`.../inquiries/departments`、`.../inquiries/export` | 4 页签 Excel 审计底稿、按部门隔离的 `.xlsx` / `.zip` 审计问询单 |
+| **专项审计报告** | `GET /api/v1/reports/capabilities`、`POST /api/v1/batches/{id}/report`、`GET .../report`、`POST /api/v1/reports/export-docx` | 离线/脱敏/本地三模式报告生成、持久化读取与无状态 Word（`.docx`）导出 |
 
 ---
 
@@ -158,68 +145,62 @@ Copy-Item .env.example .env
 
 ```text
 ledger-guard/
-├── .github/workflows/ci.yml           # GitHub Actions 持续集成流水线
-├── .streamlit/config.toml             # Streamlit 极简白底主题配置
+├── .github/workflows/ci.yml           # 双任务 CI（Python pytest + Web TypeScript/Vite 构建）
+├── start.bat                          # Windows 单端口启动脚本（http://127.0.0.1:8000）
+├── benchmarks/                        # 离线标注评测集生成器与精度基线/对比报告
 ├── data/
-│   ├── sample_expenses.csv            # 含 8 类预埋审计地雷的 200 条模拟报销流水
-│   └── sample_bank_statements.csv     # 含 5 类银企对账场景的 192 条配套银行流水
-├── docs/
-│   ├── assets/                        # README 演示动图与静态资源目录
-│   └── preview.html                   # 零依赖离线静态界面预览页
-├── frontend/                          # 独立前端（零 import src，纯 HTTP 通信）
-│   ├── api_client.py                  # httpx REST API 客户端封装（含文件下载）
-│   ├── app.py                         # Streamlit 5 标签审计工作台主编排
-│   ├── charts.py                      # Plotly 极简白底定制图表层
-│   ├── demo_data.py                   # 报销流水与银行流水一键演示数据提供器
-│   ├── metrics.py                     # 按凭证去重的涉险金额与趋势指标计算层
-│   └── styles.py                      # 极简白底 CSS 视觉系统与 html.escape 防 XSS 渲染器
+│   ├── sample_expenses.csv            # 含多类预埋审计场景的模拟报销流水
+│   └── sample_bank_statements.csv     # 配套外部银行对账单模拟数据
 ├── scripts/
-│   ├── generate_sample_data.py        # 模拟报销流水与审计地雷生成脚本
-│   ├── generate_bank_statements.py    # 配套银行对账单模拟数据生成脚本
-│   └── run_check.py                   # 命令行排查入口（含 SQLite 落库与汇总）
-├── src/                               # 后端核心引擎
-│   ├── api.py                         # FastAPI 路由与依赖注入（10 个接口）
-│   ├── cleaner.py                     # utf-8-sig 读取、文本规范化与脏数据隔离
-│   ├── llm_client.py                  # LLM Protocol 抽象与 OpenAI 兼容实现
-│   ├── reconciler.py                  # 银企两轮 1 对 1 对账引擎与恒等式校验
-│   ├── reporter.py                    # 纯函数 Prompt 构建与确定性证据提取
-│   ├── rules.py                       # 5 大反舞弊确定性规则引擎与重要性降噪
+│   ├── generate_sample_data.py        # 模拟报销流水生成脚本
+│   ├── generate_bank_statements.py    # 配套银行对账单生成脚本
+│   ├── generate_chaos_stress_data.py  # 万行混沌财务表与银行流水压测生成器
+│   ├── run_chaos_stress_benchmark.py  # 万行全链路压力测试基准脚本
+│   └── run_check.py                   # 命令行排查入口
+├── src/                               # FastAPI 后端核心引擎
+│   ├── api.py                         # REST API 路由、依赖注入与 web/dist 静态托管
+│   ├── audit_report_builder.py        # 结构化内部审计报告骨架、量化积分与整改计划构建
+│   ├── cleaner.py                     # CSV/Excel 解析、中文表头识别与清洗隔离
+│   ├── exporter.py                    # 按部门隔离《审计问询单》(.xlsx/.zip) 与公式注入防御
+│   ├── fact_verifier.py               # 报告后置确定性事实核验（凭证号/行号/金额）
+│   ├── llm_client.py                  # LLM Protocol 抽象、云端与本地私有模型客户端
+│   ├── normalizer.py                  # 通用中文企业往来单位归一化与并查集聚类
+│   ├── privacy.py                     # 外发三层脱敏（实体代号替换 + 阻断原始摘要）
+│   ├── reconciler.py                  # 银企分层核销引擎（VAT 价税 + N对1 + 手续费 + 恒等式）
+│   ├── report_docx.py                 # 正式 Word（.docx）内部审计报告生成器
+│   ├── reporter.py                    # 离线/脱敏/本地三模式报告编排与分录级汇总
+│   ├── rule_registry.py               # 统一规则元数据与公式注入清洗共享模块
+│   ├── rules.py                       # 6 大反舞弊与异常测试确定性规则引擎
 │   ├── schemas.py                     # Pydantic 请求/响应数据契约
-│   ├── storage.py                     # 原生 SQLite 5 表持久化、无损迁移与 LEFT JOIN 查询
-│   └── workpaper.py                   # openpyxl 4 页签标准 Excel 审计底稿生成器
-├── tests/                             # 61 项全量离线 pytest 测试套件
-│   ├── test_v01_basic.py
-│   ├── test_v012_rules.py
-│   ├── test_v02_storage.py
-│   ├── test_v03_api.py
-│   ├── test_v04_report.py
-│   ├── test_v05_frontend_client.py
-│   ├── test_v21_advanced_rules.py
-│   ├── test_v22_reconciliation.py
-│   └── test_v23_review_workpaper.py
+│   ├── storage.py                     # SQLite WAL 多表持久化、无损迁移、软归档与只追加留痕
+│   ├── universal_ingest.py            # 多格式魔数探测、合并单元格展开与表内合计试算
+│   └── workpaper.py                   # 4 页签标准 Excel 审计工作底稿生成器
+├── web/                               # 现代 React + TypeScript + Tailwind 审计工作台
+│   ├── package.json / package-lock.json
+│   └── src/
+│       ├── App.tsx                    # 亮蓝导航壳层、批次切换、单层弹窗编排与骨架屏
+│       ├── api.ts / types.ts          # 强类型 REST API 封装与领域模型定义
+│       ├── pages/                     # Overview / Review / Ledger / Recon / Report 五大页面
+│       ├── components/                # Import / Reaudit / RulesPolicy / InquiryExport / ArchiveManager / PaginationBar
+│       └── utils/                     # 分录级队列聚合、金额分格式化与 Excel 空白模板生成
+├── frontend/                          # 遗留 Streamlit 原型工作台（保留兼容旧测试）
+├── tests/                             # 130 项全量离线 pytest 测试套件（test_v01 ~ test_v44）
 ├── .env.example                       # 环境变量配置模板（无真实密钥）
-├── .gitignore
 ├── LICENSE                            # MIT License
-└── requirements.txt                   # 锁定版本的第三方依赖清单
+└── requirements.txt                   # 锁定版本的 Python 依赖清单
 ```
 
 ---
 
-## 版本演进与后续规划（Roadmap）
+## 版本演进里程碑
 
-### 已完成里程碑（v0.1 → v2.0.0）
-- [x] **v0.0.1 – v0.1.2**：工程骨架、虚拟环境隔离、清洗隔离层、重复报销 / 拆单 / IQR 大额尖峰检测
-- [x] **v0.2 – v0.4**：原生 SQLite 持久化（整数分 + 外键）、FastAPI REST API、可溯源大模型风险简报
-- [x] **v0.5 – v1.0.0**：前后端分离工作台、GitHub Actions CI 流水线、开源文档与 `v1.0.0` 封版
-- [x] **v2.1**：滑动窗口跨日拆单、周末/期末突击、摘要红旗词、重要性水平降噪与极简白底 SaaS 工作台重构
-- [x] **v2.2**：多表交叉印证——银企两轮 1 对 1 核销引擎、SQLite `LEFT JOIN` 持久化与前端「银企对账」工作台
-- [x] **v2.3 / v2.0.0**：老库无损增量迁移、告警人工复核留痕闭环与 4 页签标准 Excel 审计底稿一键导出
-
-### 后续可扩展方向（v3.0）
-- [ ] **本福特定律（Benford's Law）** 首位数分布异常检测
-- [ ] **Docker / docker-compose** 一键容器化部署与云端在线演示
-- [ ] **Text-to-SQL** 自然语言安全只读查库助手
-- [ ] 多批次趋势对比与自动化定时巡检通知
+- [x] **v0.1 – v1.0**：清洗隔离层、基础反舞弊规则、SQLite 整数分持久化、FastAPI REST API、大模型报告与 CI 流水线
+- [x] **v2.1 – v2.3**：跨日拆单/期末突击/摘要敏感词/重要性门槛、银企对账、人工复核与 4 页签 Excel 底稿
+- [x] **v3.1 – v3.6**：离线标注评测基准、往来单位归一化、`log_iqr` 稳健统计、N 对 1 银企核销、后置事实核验、结构化专项审计报告与全站准则术语统一
+- [x] **v3.7 – v3.9**：中文财务表头 `.xlsx` 上传、红字冲销自动对冲、Word 导出、多格式万能导入（`.xls`/HTML 伪装 `.xls`/合并单元格/合计行试算/降级分析）
+- [x] **v4.0 – v4.2**：独立 React + TypeScript 亮蓝工作台、批次持久化元数据/报告、原地调参重审与单端口托管（`start.bat`）
+- [x] **v4.3**：外发三层脱敏与纯离线/本地模型报告、分科目审批线/卡线报销/白名单/自定义词库、按部门隔离《审计问询单》、只追加复核留痕、万行混沌账表压力测试与分页优化
+- [x] **v4.4**：一证多行会计分录精确汇总、增值税价税合计银企匹配（1%/3%/6%/9%/13%）、审计级软归档与只追加批次留痕、SQLite WAL 并发模式与 CI 前端构建任务
 
 ---
 

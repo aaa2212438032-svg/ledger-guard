@@ -155,27 +155,100 @@ def map_overall_rating(total_score: int) -> tuple[str, str]:
     return "不满意（重大缺陷）", "Unsatisfactory"
 
 
+def _index_expenses(
+    expenses: list[dict[str, Any]] | None,
+) -> tuple[dict[tuple[str, int], dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    exp_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    exp_list_by_vid: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    if not expenses:
+        return exp_by_key, exp_list_by_vid
+    for e in expenses:
+        vid = str(e.get("voucher_id") or "").strip()
+        if not vid:
+            continue
+        exp_list_by_vid[vid].append(e)
+        row_num = e.get("row_number")
+        if row_num is not None:
+            try:
+                exp_by_key[(vid, int(row_num))] = e
+            except (TypeError, ValueError):
+                pass
+    return exp_by_key, exp_list_by_vid
+
+
+def _resolve_alert_rows(
+    details: dict[str, Any],
+    exp_by_key: dict[tuple[str, int], dict[str, Any]],
+    exp_list_by_vid: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    raw_vs = [str(v).strip() for v in _extract_list(details, "voucher_ids", "voucher_id") if v]
+    raw_rs: list[int] = []
+    for r in _extract_list(details, "row_numbers", "row_number"):
+        try:
+            raw_rs.append(int(r))
+        except (TypeError, ValueError):
+            pass
+
+    matched: list[dict[str, Any]] = []
+    seen_local: set[tuple[str, int]] = set()
+
+    def _add(exp: dict[str, Any]) -> None:
+        key = (str(exp.get("voucher_id") or "").strip(), int(exp.get("row_number", 0)))
+        if key not in seen_local:
+            seen_local.add(key)
+            matched.append(exp)
+
+    if raw_vs and raw_rs and len(raw_vs) == len(raw_rs):
+        for vid, rn in zip(raw_vs, raw_rs):
+            hit = exp_by_key.get((vid, rn))
+            if hit is not None:
+                _add(hit)
+            else:
+                for item in exp_list_by_vid.get(vid, ()):
+                    _add(item)
+        return matched
+
+    if raw_vs and raw_rs:
+        rset = set(raw_rs)
+        for vid in dict.fromkeys(raw_vs):
+            exact = [
+                item for item in exp_list_by_vid.get(vid, ())
+                if int(item.get("row_number", -1)) in rset
+            ]
+            for item in (exact if exact else exp_list_by_vid.get(vid, ())):
+                _add(item)
+        return matched
+
+    for vid in dict.fromkeys(raw_vs):
+        for item in exp_list_by_vid.get(vid, ()):
+            _add(item)
+    return matched
+
+
 def _compute_voucher_dedup_amount(
     vouchers: list[str],
     alerts: list[dict[str, Any]],
-    exp_by_vid: dict[str, dict[str, Any]],
+    exp_by_key: dict[tuple[str, int], dict[str, Any]],
+    exp_list_by_vid: dict[str, list[dict[str, Any]]],
 ) -> Decimal:
-    seen: set[str] = set()
+    seen_row_keys: set[tuple[str, int]] = set()
+    seen_vouchers: set[str] = set()
     total = Decimal("0.00")
     for alert in alerts:
         details = alert.get("details") or {}
         a_vouchers = list(dict.fromkeys(str(v) for v in _extract_list(details, "voucher_ids", "voucher_id") if v))
-        if a_vouchers and exp_by_vid:
-            for vid in a_vouchers:
-                if vid in seen or vid not in exp_by_vid:
+        if a_vouchers and exp_list_by_vid:
+            for exp in _resolve_alert_rows(details, exp_by_key, exp_list_by_vid):
+                rkey = (str(exp.get("voucher_id") or "").strip(), int(exp.get("row_number", 0)))
+                if rkey in seen_row_keys:
                     continue
-                seen.add(vid)
-                total += _to_dec(exp_by_vid[vid].get("amount", "0.00"))
+                seen_row_keys.add(rkey)
+                total += _to_dec(exp.get("amount", "0.00"))
         elif a_vouchers:
-            new_vs = [v for v in a_vouchers if v not in seen]
+            new_vs = [v for v in a_vouchers if v not in seen_vouchers]
             if not new_vs:
                 continue
-            seen.update(new_vs)
+            seen_vouchers.update(new_vs)
             if details.get("amount") is not None and len(a_vouchers) == 1:
                 total += _to_dec(details["amount"])
             elif details.get("total_amount") is not None:
@@ -213,16 +286,12 @@ def build_structured_audit_report(
         start=Decimal("0.00"),
     ).quantize(CENT_QUANT)
 
-    exp_by_vid: dict[str, dict[str, Any]] = {}
-    if expenses:
-        for e in expenses:
-            vid = str(e.get("voucher_id") or "").strip()
-            if vid:
-                exp_by_vid[vid] = e
+    exp_by_key, exp_list_by_vid = _index_expenses(expenses)
 
     # 按类别归并告警
     grouped_alerts: dict[str, list[dict[str, Any]]] = defaultdict(list)
     all_seen_vouchers: set[str] = set()
+    all_seen_row_keys: set[tuple[str, int]] = set()
     dept_risk_map: dict[str, Decimal] = defaultdict(lambda: Decimal("0.00"))
 
     for alert in alerts:
@@ -232,15 +301,22 @@ def build_structured_audit_report(
 
         details = alert.get("details") or {}
         a_vs = [str(v) for v in _extract_list(details, "voucher_ids", "voucher_id") if v]
-        for vid in a_vs:
-            if vid not in all_seen_vouchers and vid in exp_by_vid:
+        if a_vs and exp_list_by_vid:
+            for exp in _resolve_alert_rows(details, exp_by_key, exp_list_by_vid):
+                vid = str(exp.get("voucher_id") or "").strip()
+                rkey = (vid, int(exp.get("row_number", 0)))
                 all_seen_vouchers.add(vid)
-                dept = str(exp_by_vid[vid].get("department") or "未知部门")
-                dept_risk_map[dept] += _to_dec(exp_by_vid[vid].get("amount", "0.00"))
-            elif vid not in all_seen_vouchers and not exp_by_vid:
+                if rkey not in all_seen_row_keys:
+                    all_seen_row_keys.add(rkey)
+                    dept = str(exp.get("department") or "未知部门")
+                    dept_risk_map[dept] += _to_dec(exp.get("amount", "0.00"))
+        else:
+            for vid in a_vs:
                 all_seen_vouchers.add(vid)
 
-    dedup_risk = _compute_voucher_dedup_amount(list(all_seen_vouchers), alerts, exp_by_vid)
+    dedup_risk = _compute_voucher_dedup_amount(
+        list(all_seen_vouchers), alerts, exp_by_key, exp_list_by_vid
+    )
     risk_ratio_dec = (
         (dedup_risk / legal_total * Decimal("100")).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
         if legal_total > 0
@@ -308,8 +384,9 @@ def build_structured_audit_report(
                 if v not in cat_vouchers:
                     cat_vouchers.append(v)
 
-            # 组装精简结构化观察明细行
-            first_exp = exp_by_vid.get(a_vs[0], {}) if a_vs else {}
+            # 组装精简结构化观察明细行（支持一证多行精准定位行号）
+            resolved_exps = _resolve_alert_rows(details, exp_by_key, exp_list_by_vid)
+            first_exp = resolved_exps[0] if resolved_exps else {}
             row_amt = (
                 _to_dec(details["total_amount"])
                 if details.get("total_amount") is not None
@@ -319,7 +396,7 @@ def build_structured_audit_report(
                     else (
                         _to_dec(details["fingerprint"]["amount"]) * Decimal(len(a_vs) or 1)
                         if isinstance(details.get("fingerprint"), dict) and details["fingerprint"].get("amount") is not None
-                        else _to_dec(first_exp.get("amount", "0.00"))
+                        else sum((_to_dec(re_.get("amount", "0.00")) for re_ in resolved_exps), start=Decimal("0.00"))
                     )
                 )
             )
@@ -334,7 +411,9 @@ def build_structured_audit_report(
                 }
             )
 
-        finding_amt = _compute_voucher_dedup_amount(cat_vouchers, cat_alerts, exp_by_vid)
+        finding_amt = _compute_voucher_dedup_amount(
+            cat_vouchers, cat_alerts, exp_by_key, exp_list_by_vid
+        )
         sample_ratio = (
             (Decimal(len(cat_vouchers)) / Decimal(clean_rows) * Decimal("100")).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
             if clean_rows > 0

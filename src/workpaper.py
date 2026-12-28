@@ -97,28 +97,76 @@ def _compute_dedup_risk_amount(
     alerts: list[dict[str, Any]],
     expenses: list[dict[str, Any]] | None = None,
 ) -> Decimal:
-    """按凭证号去重计算涉险总金额（全链路 Decimal 精确累加）。"""
-    exp_amt_by_vid: dict[str, Decimal] = {}
+    """按涉险明细行（凭证号+行号）去重计算涉险总金额，支持一证多行分录且全链路 Decimal 精确累加。"""
+    exp_amt_by_key: dict[tuple[str, int], Decimal] = {}
+    exp_rows_by_vid: dict[str, list[tuple[int, Decimal]]] = {}
     if expenses:
         for e in expenses:
             vid = str(e.get("voucher_id") or "").strip()
-            if vid:
-                exp_amt_by_vid[vid] = _to_decimal(e.get("amount", "0.00"))
+            if not vid:
+                continue
+            amt = _to_decimal(e.get("amount", "0.00"))
+            try:
+                rn = int(e.get("row_number", 0))
+            except (TypeError, ValueError):
+                rn = 0
+            exp_amt_by_key[(vid, rn)] = amt
+            exp_rows_by_vid.setdefault(vid, []).append((rn, amt))
 
+    seen_row_keys: set[tuple[str, int]] = set()
     seen_vouchers: set[str] = set()
     total_risk = Decimal("0.00")
 
     for alert in alerts:
         details = alert.get("details") or {}
-        vouchers, _ = _extract_vouchers_and_rows(alert)
+        raw_vouchers: list[str] = []
+        if isinstance(details.get("voucher_ids"), list):
+            raw_vouchers.extend(str(v).strip() for v in details["voucher_ids"] if v)
+        elif details.get("voucher_id"):
+            raw_vouchers.append(str(details["voucher_id"]).strip())
 
-        if vouchers and exp_amt_by_vid:
-            for vid in vouchers:
-                if vid in seen_vouchers:
+        raw_rows: list[int] = []
+        if isinstance(details.get("row_numbers"), list):
+            for r in details["row_numbers"]:
+                try:
+                    raw_rows.append(int(r))
+                except (TypeError, ValueError):
+                    pass
+        elif details.get("row_number") is not None:
+            try:
+                raw_rows.append(int(details["row_number"]))
+            except (TypeError, ValueError):
+                pass
+
+        vouchers = list(dict.fromkeys(raw_vouchers))
+
+        if raw_vouchers and exp_rows_by_vid:
+            matched_keys: list[tuple[str, int, Decimal]] = []
+            if len(raw_vouchers) == len(raw_rows) and raw_rows:
+                for vid, rn in zip(raw_vouchers, raw_rows):
+                    if (vid, rn) in exp_amt_by_key:
+                        matched_keys.append((vid, rn, exp_amt_by_key[(vid, rn)]))
+                    else:
+                        for er, eamt in exp_rows_by_vid.get(vid, ()):
+                            matched_keys.append((vid, er, eamt))
+            elif raw_rows:
+                rset = set(raw_rows)
+                for vid in vouchers:
+                    exact = [(er, eamt) for er, eamt in exp_rows_by_vid.get(vid, ()) if er in rset]
+                    for er, eamt in (exact if exact else exp_rows_by_vid.get(vid, ())):
+                        matched_keys.append((vid, er, eamt))
+            else:
+                for vid in vouchers:
+                    for er, eamt in exp_rows_by_vid.get(vid, ()):
+                        matched_keys.append((vid, er, eamt))
+
+            for vid, rn, amt in matched_keys:
+                rkey = (vid, rn)
+                if rkey in seen_row_keys:
                     continue
-                if vid in exp_amt_by_vid:
-                    seen_vouchers.add(vid)
-                    total_risk += exp_amt_by_vid[vid]
+                seen_row_keys.add(rkey)
+                seen_vouchers.add(vid)
+                total_risk += amt
             continue
 
         # 无原始流水映射时，基于告警详情按凭证去重估算

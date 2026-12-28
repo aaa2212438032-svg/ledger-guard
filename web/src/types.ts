@@ -39,6 +39,27 @@ export interface BatchListItem {
   dirty_rows: number;
   alert_count: number;
   reviewed_count: number;
+  is_archived?: boolean;
+  archived_at?: string;
+  archive_reason?: string;
+}
+
+export interface BatchArchiveResponse {
+  batch_id: number;
+  is_archived: boolean;
+  archived_at: string;
+  archived_by: string;
+  archive_reason: string;
+}
+
+export interface BatchAuditLogItem {
+  id: number;
+  batch_id: number;
+  source_file: string;
+  action: 'IMPORT' | 'ARCHIVE' | 'RESTORE' | 'DELETE' | string;
+  operator: string;
+  reason: string;
+  created_at: string;
 }
 
 export interface DirtyRecordItem {
@@ -234,6 +255,7 @@ export interface ReconciliationSummary {
   dirty_bank_rows: number;
   consolidated_group_count: number;
   fee_adjusted_count: number;
+  tax_adjusted_count?: number;
 }
 
 export interface ReconciliationItem {

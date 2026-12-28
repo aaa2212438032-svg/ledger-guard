@@ -25,6 +25,7 @@ export function ReconPage({
   const [feeTolerance, setFeeTolerance] = useState('5.00');
   const [consolidated, setConsolidated] = useState(true);
   const [fuzzyParty, setFuzzyParty] = useState(true);
+  const [taxRateMatch, setTaxRateMatch] = useState(true);
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'DIFF' | 'MATCHED' | 'BOOK_ONLY' | 'BANK_ONLY' | 'AMOUNT_MISMATCH'>('DIFF');
   const [loading, setLoading] = useState(false);
   const [showGroups, setShowGroups] = useState(true);
@@ -50,6 +51,7 @@ export function ReconPage({
         enableConsolidatedMatching: consolidated,
         feeToleranceYuan: feeNum.toFixed(2),
         enableFuzzyCounterparty: fuzzyParty,
+        enableTaxRateMatching: taxRateMatch,
       });
       onUpdated(res);
       onToast('银企对账完成');
@@ -172,6 +174,18 @@ export function ReconPage({
             className="accent-[#0057FF]"
           />
           往来单位归并
+        </label>
+        <label
+          title="自动识别不含税入账与含增值税银行实付（1%/3%/6%/9%/13% 税率）"
+          className="inline-flex items-center gap-1.5 text-xs text-[#0F172A] cursor-pointer"
+        >
+          <input
+            type="checkbox"
+            checked={taxRateMatch}
+            onChange={(e) => setTaxRateMatch(e.target.checked)}
+            className="accent-[#0057FF]"
+          />
+          增值税价税合计匹配
         </label>
       </div>
 
@@ -320,13 +334,20 @@ export function ReconPage({
                   </button>
                 ))}
               </div>
-              <span
-                className={`text-xs font-medium ${
-                  reconciliation.summary.is_balanced ? 'text-[#059669]' : 'text-[#DC2626]'
-                }`}
-              >
-                {reconciliation.summary.is_balanced ? '试算平衡' : '试算不平'}
-              </span>
+              <div className="flex items-center gap-3">
+                {(reconciliation.summary.tax_adjusted_count ?? 0) > 0 && (
+                  <span className="text-xs text-[#0057FF] bg-[#EFF6FF] px-2.5 py-0.5 rounded-full tabular-nums">
+                    含税匹配 {reconciliation.summary.tax_adjusted_count} 笔
+                  </span>
+                )}
+                <span
+                  className={`text-xs font-medium ${
+                    reconciliation.summary.is_balanced ? 'text-[#059669]' : 'text-[#DC2626]'
+                  }`}
+                >
+                  {reconciliation.summary.is_balanced ? '试算平衡' : '试算不平'}
+                </span>
+              </div>
             </div>
             <div className="max-h-[460px] overflow-auto">
               <table className="w-full text-xs border-collapse">

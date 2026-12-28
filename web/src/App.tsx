@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
   Database,
   FileSpreadsheet,
   FileText,
@@ -10,12 +11,10 @@ import {
   ShieldAlert,
   SlidersHorizontal,
   Table2,
-  Trash2,
   Upload,
 } from 'lucide-react';
 import {
   buildBuiltinSampleExpenseFile,
-  deleteBatch,
   downloadWorkpaperBlob,
   generateBatchReport,
   getBatchAlerts,
@@ -28,6 +27,7 @@ import {
   triggerBlobDownload,
   uploadAuditFile,
 } from './api';
+import { ArchiveManagerModal } from './components/ArchiveManagerModal';
 import { ImportModal } from './components/ImportModal';
 import { InquiryExportModal } from './components/InquiryExportModal';
 import { ReauditModal } from './components/ReauditModal';
@@ -100,6 +100,7 @@ export default function App() {
   const [reauditOpen, setReauditOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [inquiryOpen, setInquiryOpen] = useState(false);
+  const [archiveOpen, setArchiveOpen] = useState(false);
   const [auditParams, setAuditParams] = useState<AuditParams>({ ...DEFAULT_AUDIT_PARAMS });
   const [toast, setToast] = useState('');
   const loadSeqRef = useRef(0);
@@ -293,31 +294,31 @@ export default function App() {
     []
   );
 
-  const handleDeleteCurrentBatch = async () => {
-    if (!batchId) return;
-    if (!window.confirm(`确定删除历史批次 #${batchId} 及其全部关联数据吗？`)) return;
-    try {
-      await deleteBatch(batchId);
-      const list = await listBatches(50);
-      setBatches(list);
-      if (list.length > 0) {
-        await loadBatchDetail(list[0].id, list);
-      } else {
-        setBatchId(null);
-        setExpenses([]);
-        setAlerts([]);
-        setReconciliation(null);
-        setReport(null);
-        setDirtyRecords([]);
-        setDirtyCount(0);
-        setReversalPairs([]);
-        setUnmatchedReversals([]);
-        setSkippedProcedures([]);
-      }
-      showToast(`已删除批次 #${batchId}`);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '删除批次失败');
+  const handleArchivedCurrentBatch = async (archivedId: number) => {
+    const list = await listBatches(50);
+    setBatches(list);
+    if (list.length > 0) {
+      await loadBatchDetail(list[0].id, list);
+    } else {
+      setBatchId(null);
+      setExpenses([]);
+      setAlerts([]);
+      setReconciliation(null);
+      setReport(null);
+      setDirtyRecords([]);
+      setDirtyCount(0);
+      setReversalPairs([]);
+      setUnmatchedReversals([]);
+      setSkippedProcedures([]);
     }
+    showToast(`批次 #${archivedId} 已移入归档箱，可随时恢复`);
+  };
+
+  const handleRestoredBatch = async (restoredId: number) => {
+    const list = await listBatches(50);
+    setBatches(list);
+    await loadBatchDetail(restoredId, list);
+    showToast(`已恢复审计批次 #${restoredId}`);
   };
 
   const handleReauditCompleted = async (res: ReauditBatchResponse, nextParams: AuditParams) => {
@@ -454,18 +455,18 @@ export default function App() {
                     >
                       <Settings className="w-3.5 h-3.5" />
                     </button>
-                    <button
-                      type="button"
-                      onClick={handleDeleteCurrentBatch}
-                      title="删除当前批次"
-                      className="h-9 w-9 rounded-xl bg-white border border-[#E2E8F0] text-[#475569] hover:text-[#DC2626] hover:border-[#DC2626] inline-flex items-center justify-center shadow-sm transition-colors shrink-0"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
                   </>
                 )}
               </div>
             )}
+            <button
+              type="button"
+              onClick={() => setArchiveOpen(true)}
+              title="批次归档与操作留痕"
+              className="h-9 w-9 rounded-xl bg-white border border-[#E2E8F0] text-[#475569] hover:text-[#0057FF] hover:border-[#0057FF] inline-flex items-center justify-center shadow-sm transition-colors shrink-0"
+            >
+              <Archive className="w-3.5 h-3.5" />
+            </button>
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
@@ -622,6 +623,15 @@ export default function App() {
         open={inquiryOpen}
         batchId={batchId}
         onClose={() => setInquiryOpen(false)}
+        onToast={showToast}
+      />
+
+      <ArchiveManagerModal
+        open={archiveOpen}
+        currentBatch={batches.find((b) => b.id === batchId) ?? null}
+        onClose={() => setArchiveOpen(false)}
+        onArchivedCurrent={handleArchivedCurrentBatch}
+        onRestoredBatch={handleRestoredBatch}
         onToast={showToast}
       />
 

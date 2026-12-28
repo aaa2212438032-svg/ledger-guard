@@ -111,14 +111,28 @@ export function buildVoucherQueue(
   alerts: AlertItem[],
   reconciliation: ReconciliationResponse | null
 ): VoucherQueueItem[] {
-  const expByVid = new Map<string, ExpenseRecordItem>();
+  const expsByVid = new Map<string, ExpenseRecordItem[]>();
+  const expByKey = new Map<string, ExpenseRecordItem>();
   for (const e of expenses) {
-    if (e.voucher_id) expByVid.set(e.voucher_id, e);
+    if (!e.voucher_id) continue;
+    const list = expsByVid.get(e.voucher_id) || [];
+    list.push(e);
+    expsByVid.set(e.voucher_id, list);
+    expByKey.set(`${e.voucher_id}#${e.row_number}`, e);
   }
   const reconByVid = new Map<string, ReconciliationItem>();
   if (reconciliation) {
     for (const r of reconciliation.items) {
-      if (r.voucher_id) reconByVid.set(r.voucher_id, r);
+      if (r.voucher_id) {
+        const existing = reconByVid.get(r.voucher_id);
+        // 若同一凭证存在多条对账项，优先展示异常项（BOOK_ONLY / AMOUNT_MISMATCH）
+        if (
+          !existing ||
+          (existing.match_status === 'MATCHED' && r.match_status !== 'MATCHED')
+        ) {
+          reconByVid.set(r.voucher_id, r);
+        }
+      }
     }
   }
 
@@ -134,13 +148,60 @@ export function buildVoucherQueue(
 
   const queue: VoucherQueueItem[] = [];
   for (const [vid, vAlerts] of alertsByVid.entries()) {
-    const exp = expByVid.get(vid);
-    const amountCents = exp ? (exp.amount_cents ?? yuanToCents(exp.amount)) : 0;
+    const allVoucherExps = expsByVid.get(vid) || [];
+    const matchedRowsMap = new Map<number, ExpenseRecordItem>();
+
+    for (const a of vAlerts) {
+      const aVids = extractAlertVoucherIds(a);
+      const aRows = extractAlertRowNumbers(a);
+      let foundForAlert = false;
+      if (aVids.length === aRows.length && aRows.length > 0) {
+        for (let idx = 0; idx < aVids.length; idx++) {
+          if (aVids[idx] !== vid) continue;
+          const hit = expByKey.get(`${vid}#${aRows[idx]}`);
+          if (hit) {
+            matchedRowsMap.set(hit.row_number, hit);
+            foundForAlert = true;
+          }
+        }
+      } else if (aRows.length > 0) {
+        const rowSet = new Set(aRows);
+        for (const candidate of allVoucherExps) {
+          if (rowSet.has(candidate.row_number)) {
+            matchedRowsMap.set(candidate.row_number, candidate);
+            foundForAlert = true;
+          }
+        }
+      }
+      if (!foundForAlert) {
+        for (const candidate of allVoucherExps) {
+          matchedRowsMap.set(candidate.row_number, candidate);
+        }
+      }
+    }
+
+    const matchedRows = Array.from(matchedRowsMap.values()).sort(
+      (a, b) => a.row_number - b.row_number
+    );
+    const exp = matchedRows[0] || allVoucherExps[0];
+    const amountCents = matchedRows.reduce(
+      (sum, row) => sum + (row.amount_cents ?? yuanToCents(row.amount)),
+      0
+    );
+
     const uniqueRules: string[] = [];
     const ruleLabels: string[] = [];
     const explainTags: string[] = [];
     const vendorsInvolved = new Set<string>();
     const statuses: ReviewStatus[] = [];
+
+    if (allVoucherExps.length >= 2) {
+      explainTags.push(
+        matchedRows.length < allVoucherExps.length
+          ? `多行分录（凭证共 ${allVoucherExps.length} 行，涉疑 ${matchedRows.length} 行）`
+          : `多行分录（共 ${allVoucherExps.length} 行合计）`
+      );
+    }
 
     for (const a of vAlerts) {
       if (!uniqueRules.includes(a.rule_name)) {
@@ -179,8 +240,23 @@ export function buildVoucherQueue(
     const firstD = (vAlerts[0]?.details || {}) as Record<string, unknown>;
     const firstGrp = (firstD.group || {}) as Record<string, unknown>;
     const rowNumbers = extractAlertRowNumbers(vAlerts[0]);
-    const vendorName = exp?.vendor || String(firstD.vendor || firstGrp.vendor || '—');
-    if (vendorName && vendorName !== '—') vendorsInvolved.add(vendorName);
+    const distinctDepts = Array.from(
+      new Set(matchedRows.map((r) => r.department).filter(Boolean))
+    );
+    const distinctCats = Array.from(
+      new Set(matchedRows.map((r) => r.category).filter(Boolean))
+    );
+    const distinctVendors = Array.from(
+      new Set(matchedRows.map((r) => r.vendor).filter(Boolean))
+    );
+    const vendorName =
+      distinctVendors.join(' / ') ||
+      exp?.vendor ||
+      String(firstD.vendor || firstGrp.vendor || '—');
+    for (const vn of distinctVendors) vendorsInvolved.add(vn);
+    if (vendorName && vendorName !== '—' && !distinctVendors.length) {
+      vendorsInvolved.add(vendorName);
+    }
 
     queue.push({
       voucher_id: vid,
@@ -188,12 +264,22 @@ export function buildVoucherQueue(
       risk_level: riskLevel,
       amount_cents: amountCents,
       amount_str: centsToFormatted(amountCents),
-      department: exp?.department || String(firstD.department || firstGrp.department || '—'),
-      category: exp?.category || String(firstD.category || '—'),
+      department:
+        distinctDepts.join(' / ') ||
+        exp?.department ||
+        String(firstD.department || firstGrp.department || '—'),
+      category: distinctCats.join(' / ') || exp?.category || String(firstD.category || '—'),
       vendor: vendorName,
       expense_date: exp?.expense_date || String(firstD.expense_date || '—'),
       row_number: exp?.row_number ?? (rowNumbers[0] ?? '—'),
-      note: exp?.note || '',
+      note:
+        matchedRows.length > 1
+          ? matchedRows
+              .map((r) => r.note)
+              .filter(Boolean)
+              .slice(0, 2)
+              .join('；')
+          : exp?.note || '',
       rules_hit: uniqueRules,
       rule_labels: ruleLabels,
       alerts: vAlerts,

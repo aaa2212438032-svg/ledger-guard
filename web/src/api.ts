@@ -2,6 +2,8 @@ import { DEFAULT_AUDIT_PARAMS } from './types';
 import type {
   AlertItem,
   AuditParams,
+  BatchArchiveResponse,
+  BatchAuditLogItem,
   BatchListItem,
   BatchMetadataResponse,
   BatchReportResponse,
@@ -58,11 +60,51 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-export async function listBatches(limit = 50): Promise<BatchListItem[]> {
+export async function listBatches(
+  limit = 50,
+  includeArchived = false
+): Promise<BatchListItem[]> {
+  const q = new URLSearchParams({
+    limit: String(limit),
+    include_archived: String(includeArchived),
+  });
   const data = await requestJson<{ batches: BatchListItem[] }>(
-    `/api/v1/batches?limit=${limit}`
+    `/api/v1/batches?${q.toString()}`
   );
   return data.batches;
+}
+
+export async function archiveBatch(
+  batchId: number,
+  operator = '',
+  reason = ''
+): Promise<BatchArchiveResponse> {
+  return requestJson<BatchArchiveResponse>(`/api/v1/batches/${batchId}/archive`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ operator, reason }),
+  });
+}
+
+export async function restoreBatch(
+  batchId: number,
+  operator = '',
+  reason = ''
+): Promise<BatchArchiveResponse> {
+  return requestJson<BatchArchiveResponse>(`/api/v1/batches/${batchId}/restore`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ operator, reason }),
+  });
+}
+
+export async function listBatchAuditLogs(
+  limit = 100
+): Promise<BatchAuditLogItem[]> {
+  const data = await requestJson<{ logs: BatchAuditLogItem[] }>(
+    `/api/v1/audit-logs/batches?limit=${limit}`
+  );
+  return data.logs;
 }
 
 export async function getBatchSummary(
@@ -247,6 +289,7 @@ export async function uploadBankReconciliation(
     enableConsolidatedMatching: boolean;
     feeToleranceYuan: string;
     enableFuzzyCounterparty: boolean;
+    enableTaxRateMatching?: boolean;
   }
 ): Promise<ReconciliationResponse> {
   const params = new URLSearchParams({
@@ -254,6 +297,7 @@ export async function uploadBankReconciliation(
     enable_consolidated_matching: String(opts.enableConsolidatedMatching),
     fee_tolerance_yuan: opts.feeToleranceYuan,
     enable_fuzzy_counterparty: String(opts.enableFuzzyCounterparty),
+    enable_tax_rate_matching: String(Boolean(opts.enableTaxRateMatching)),
   });
   const form = new FormData();
   form.append('file', file);
