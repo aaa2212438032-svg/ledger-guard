@@ -52,3 +52,29 @@ jobs:
       - name: Build TypeScript & Vite production bundle
         working-directory: web
         run: npm run build
+
+  docker-smoke-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build multi-stage Docker image
+        run: docker build -t ledgerguard:ci .
+
+      - name: Start container and verify /health, API, and SPA root
+        run: |
+          docker run -d --name lg-smoke -p 8000:8000 ledgerguard:ci
+          trap 'docker logs lg-smoke || true; docker rm -f lg-smoke || true' EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8000/health > /tmp/health.json; then
+              break
+            fi
+            sleep 1
+          done
+          cat /tmp/health.json
+          grep -q '"status":"ok"' /tmp/health.json
+          grep -q '"version":"5.0.0"' /tmp/health.json
+          curl -fsS http://127.0.0.1:8000/api/v1/reports/capabilities | grep -q '"offline_available":true'
+          curl -fsS http://127.0.0.1:8000/ | grep -q "LedgerGuard"
