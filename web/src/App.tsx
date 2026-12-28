@@ -73,8 +73,17 @@ const NAV_ITEMS: Array<{ key: NavKey; label: string; icon: typeof LayoutDashboar
   { key: 'report', label: '审计报告', icon: FileText },
 ];
 
+function getInitialNav(): NavKey {
+  if (typeof window === 'undefined') return 'overview';
+  const raw = new URLSearchParams(window.location.search).get('tab');
+  if (raw === 'overview' || raw === 'review' || raw === 'ledger' || raw === 'recon' || raw === 'report') {
+    return raw;
+  }
+  return 'overview';
+}
+
 export default function App() {
-  const [nav, setNav] = useState<NavKey>('overview');
+  const [nav, setNav] = useState<NavKey>(getInitialNav);
   const [batches, setBatches] = useState<BatchListItem[]>([]);
   const [batchId, setBatchId] = useState<number | null>(null);
   const [expenses, setExpenses] = useState<ExpenseRecordItem[]>([]);

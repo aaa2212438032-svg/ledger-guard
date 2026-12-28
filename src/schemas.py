@@ -1,4 +1,4 @@
-"""FastAPI 响应数据契约（v0.3）：使用 Pydantic BaseModel。
+"""FastAPI 响应数据契约：使用 Pydantic BaseModel。
 
 规范说明：
 - 所有返回给前端/调用方的金额字段统一使用精确字符串（如 "19.99"），严禁退回 float。
@@ -16,7 +16,7 @@ class HealthResponse(BaseModel):
     """健康检查响应。"""
 
     status: str = Field(..., examples=["ok"])
-    version: str = Field(..., examples=["0.3.0"])
+    version: str = Field(..., examples=["5.0.0"])
 
 
 class DirtyRecordItem(BaseModel):

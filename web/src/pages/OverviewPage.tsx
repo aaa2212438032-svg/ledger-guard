@@ -306,6 +306,7 @@ export function OverviewPage({
                   stroke="#0057FF"
                   strokeWidth={2.2}
                   fill="url(#lgBlueArea)"
+                  isAnimationActive={false}
                 />
                 <Area
                   type="monotone"
@@ -313,6 +314,7 @@ export function OverviewPage({
                   stroke="#F59E0B"
                   strokeWidth={2.2}
                   fill="url(#lgAmberArea)"
+                  isAnimationActive={false}
                 />
               </AreaChart>
             </ResponsiveContainer>
@@ -340,6 +342,7 @@ export function OverviewPage({
                       outerRadius={68}
                       paddingAngle={2}
                       stroke="none"
+                      isAnimationActive={false}
                     >
                       {ruleStats.map((_, i) => (
                         <Cell key={i} fill={DONUT_COLORS[i % DONUT_COLORS.length]} />

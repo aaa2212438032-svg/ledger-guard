@@ -8,4 +8,30 @@ export default defineConfig({
     port: 5173,
     host: '127.0.0.1',
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined
+          if (id.includes('/node_modules/xlsx/')) return 'vendor-xlsx'
+          if (
+            id.includes('/node_modules/recharts/') ||
+            id.includes('/node_modules/d3-') ||
+            id.includes('/node_modules/victory-vendor/')
+          ) {
+            return 'vendor-charts'
+          }
+          if (id.includes('/node_modules/lucide-react/')) return 'vendor-icons'
+          if (
+            id.includes('/node_modules/react/') ||
+            id.includes('/node_modules/react-dom/') ||
+            id.includes('/node_modules/scheduler/')
+          ) {
+            return 'vendor-react'
+          }
+          return 'vendor-misc'
+        },
+      },
+    },
+  },
 })
