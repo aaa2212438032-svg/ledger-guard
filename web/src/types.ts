@@ -254,6 +254,7 @@ export interface ReconciliationSummary {
   is_balanced: boolean;
   dirty_bank_rows: number;
   consolidated_group_count: number;
+  split_payment_group_count?: number;
   fee_adjusted_count: number;
   tax_adjusted_count?: number;
 }

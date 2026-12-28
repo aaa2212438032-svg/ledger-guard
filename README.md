@@ -1,11 +1,11 @@
 # LedgerGuard（账本守卫）
 
 [![CI](https://github.com/aaa2212438032-svg/ledger-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/aaa2212438032-svg/ledger-guard/actions/workflows/ci.yml)
-![Release](https://img.shields.io/badge/Release-v4.4-0057FF)
+![Release](https://img.shields.io/badge/Release-v4.5-0057FF)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.168-009688?logo=fastapi&logoColor=white)
 ![React + TypeScript](https://img.shields.io/badge/React%2019%20%2B%20TypeScript-Vite%206-0057FF?logo=react&logoColor=white)
-![Tests](https://img.shields.io/badge/Offline%20Tests-130%20Passed-059669)
+![Tests](https://img.shields.io/badge/Offline%20Tests-140%20Passed-059669)
 ![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B.svg)
 
 > **确定性优先的企业费用与资金流水内部审计工作台（CAATs）** —— 覆盖「多格式万能账表导入与表内试算 → 6 大反舞弊与异常测试规则 → 银企 N 对 1 与增值税价税合计交叉核销 → 人工复核与不可变留痕 → 分部门审计问询单 / 4 页签 Excel 底稿 / Word 专项报告导出 → 审计级软归档」全流程。
@@ -94,7 +94,7 @@ Copy-Item .env.example .env
 ### 4. 运行全量自动化测试与前端校验
 
 ```powershell
-# 全量 130 项离线自动化测试（零外网、零 Token 成本、tmp_path 隔离）
+# 全量 140 项离线自动化测试（零外网、零 Token 成本、tmp_path 隔离）
 .\.venv\Scripts\python.exe -m pytest -v
 
 # 前端 TypeScript 类型检查与生产构建
@@ -201,6 +201,7 @@ ledger-guard/
 - [x] **v4.0 – v4.2**：独立 React + TypeScript 亮蓝工作台、批次持久化元数据/报告、原地调参重审与单端口托管（`start.bat`）
 - [x] **v4.3**：外发三层脱敏与纯离线/本地模型报告、分科目审批线/卡线报销/白名单/自定义词库、按部门隔离《审计问询单》、只追加复核留痕、万行混沌账表压力测试与分页优化
 - [x] **v4.4**：一证多行会计分录精确汇总、增值税价税合计银企匹配（1%/3%/6%/9%/13%）、审计级软归档与只追加批次留痕、SQLite WAL 并发模式与 CI 前端构建任务
+- [x] **v4.5**：15k/30k 双档地狱级混沌压测排雷与实务增强——日历日期严格校验、隐形零宽空格清洗、TSV 孤立引号容错、用友未合并续行向下继承、`辅助核算-客商` 映射与 `本年累计` 试算优先、网银附言凭证号自动提取、银行 1 对 N 分批付款核销、报告页证据分页（DOM 降 96.4%）与 `Low` 低风险徽章修复
 
 ---
 

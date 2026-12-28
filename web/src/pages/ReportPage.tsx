@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { FileDown, FileText, ShieldCheck } from 'lucide-react';
 import { exportReportDocxBlob, triggerBlobDownload } from '../api';
 import { AmountText } from '../components/AmountText';
+import { PaginationBar } from '../components/PaginationBar';
 import type {
   AlertItem,
   BatchReportResponse,
@@ -40,6 +41,18 @@ export function ReportPage({
   onToast: (msg: string) => void;
 }) {
   const [exportingDocx, setExportingDocx] = useState(false);
+  const [evPage, setEvPage] = useState(1);
+  const [evPageSize, setEvPageSize] = useState(30);
+
+  useEffect(() => {
+    setEvPage(1);
+  }, [batchId, report?.generated_at, evPageSize]);
+
+  const evidenceRefs = report?.evidence_refs || [];
+  const pagedEvidenceRefs = useMemo(() => {
+    const start = (evPage - 1) * evPageSize;
+    return evidenceRefs.slice(start, start + evPageSize);
+  }, [evidenceRefs, evPage, evPageSize]);
 
   const modeOptions = capabilities?.modes || [
     { key: 'offline' as const, label: '纯离线标准模板', available: true, description: '零外网请求' },
@@ -223,6 +236,10 @@ export function ReportPage({
                           <span className="px-2 py-0.5 text-[11px] font-medium rounded-full bg-[#FEF2F2] text-[#DC2626]">
                             高风险
                           </span>
+                        ) : fd.rating === 'Low' ? (
+                          <span className="px-2 py-0.5 text-[11px] font-medium rounded-full bg-[#F1F5F9] text-[#475569]">
+                            低风险
+                          </span>
                         ) : (
                           <span className="px-2 py-0.5 text-[11px] font-medium rounded-full bg-[#FFFBEB] text-[#D97706]">
                             中风险
@@ -313,21 +330,22 @@ export function ReportPage({
         )}
       </div>
 
-      {/* 右栏：支持性审计证据索引（整行可点跳回疑点复核） */}
+      {/* 右栏：支持性审计证据索引（分页渲染，杜绝万行级 DOM 膨胀） */}
       <div className="lg-card col-span-4 overflow-hidden">
-        <div className="px-4 py-3.5 border-b border-[#E2E8F0]">
+        <div className="px-4 py-3.5 border-b border-[#E2E8F0] flex items-center justify-between gap-2">
           <h3 className="text-sm font-semibold text-[#0F172A]">支持性证据索引</h3>
+          <span className="text-xs text-[#94A3B8] tabular-nums">{evidenceRefs.length} 项</span>
         </div>
-        <div className="max-h-[680px] overflow-y-auto divide-y divide-[#F1F5F9]">
-          {report.evidence_refs.length === 0 ? (
+        <div className="max-h-[640px] overflow-y-auto divide-y divide-[#F1F5F9]">
+          {evidenceRefs.length === 0 ? (
             <div className="py-10 text-center text-xs text-[#94A3B8]">无异常证据</div>
           ) : (
-            report.evidence_refs.map((ref, idx) => {
+            pagedEvidenceRefs.map((ref, idx) => {
               const meta = getRuleMeta(ref.rule_name);
               const firstVid = ref.voucher_ids[0];
               return (
                 <div
-                  key={idx}
+                  key={`${evPage}-${idx}`}
                   onClick={() => firstVid && onSelectVoucher(firstVid)}
                   className={`px-4 py-3 text-xs transition-colors ${
                     firstVid ? 'hover:bg-[#EFF6FF] cursor-pointer' : ''
@@ -343,6 +361,15 @@ export function ReportPage({
             })
           )}
         </div>
+        {evidenceRefs.length > evPageSize && (
+          <PaginationBar
+            total={evidenceRefs.length}
+            page={evPage}
+            pageSize={evPageSize}
+            onPageChange={setEvPage}
+            onPageSizeChange={setEvPageSize}
+          />
+        )}
       </div>
     </div>
   );

@@ -759,7 +759,10 @@ def get_bank_reconciliation(db_path: str | Path, batch_id: int) -> dict[str, Any
         bank_only_count = 0
         bank_only_amount_cents = 0
         total_book_records = 0
+        matched_exp_ids: set[int] = set()
+        all_book_exp_ids: set[int] = set()
         bank_stmt_ref_counts: dict[int, int] = {}
+        exp_ref_counts: dict[int, int] = {}
         fee_adjusted_count = 0
         tax_adjusted_count = 0
 
@@ -768,6 +771,7 @@ def get_bank_reconciliation(db_path: str | Path, batch_id: int) -> dict[str, Any
             book_c = int(row["book_amount_cents"])
             bank_c = int(row["bank_amount_cents"])
             diff_c = int(row["diff_cents"])
+            eid_val = int(row["expense_id"]) if row["expense_id"] is not None else None
 
             book_total_cents += book_c
             bank_total_cents += bank_c
@@ -777,10 +781,19 @@ def get_bank_reconciliation(db_path: str | Path, batch_id: int) -> dict[str, Any
                 matched_amount_cents += book_c
                 matched_bank_amount_cents += bank_c
                 total_book_records += 1
+                if eid_val is not None:
+                    matched_exp_ids.add(eid_val)
+                    all_book_exp_ids.add(eid_val)
+                    exp_ref_counts[eid_val] = exp_ref_counts.get(eid_val, 0) + 1
                 note_str = str(row["match_note"] or "")
                 if "增值税" in note_str:
                     tax_adjusted_count += 1
-                elif diff_c != 0:
+                elif "手续费" in note_str or (
+                    diff_c != 0
+                    and "1对N分批付款" not in note_str
+                    and "整证核销" not in note_str
+                    and "N对1合并付款" not in note_str
+                ):
                     fee_adjusted_count += 1
                 if row["bank_statement_id"] is not None:
                     bsid = int(row["bank_statement_id"])
@@ -790,10 +803,14 @@ def get_bank_reconciliation(db_path: str | Path, batch_id: int) -> dict[str, Any
                 mismatch_book_cents += book_c
                 mismatch_bank_cents += bank_c
                 total_book_records += 1
+                if eid_val is not None:
+                    all_book_exp_ids.add(eid_val)
             elif status == "BOOK_ONLY":
                 book_only_count += 1
                 book_only_amount_cents += book_c
                 total_book_records += 1
+                if eid_val is not None:
+                    all_book_exp_ids.add(eid_val)
             elif status == "BANK_ONLY":
                 bank_only_count += 1
                 bank_only_amount_cents += bank_c
@@ -830,8 +847,12 @@ def get_bank_reconciliation(db_path: str | Path, batch_id: int) -> dict[str, Any
         book_ok = (matched_amount_cents + mismatch_book_cents + book_only_amount_cents) == book_total_cents
         bank_ok = (matched_bank_amount_cents + mismatch_bank_cents + bank_only_amount_cents) == bank_total_cents
         diff_ok = sum(it["diff_cents"] for it in items) == net_diff_cents
-        match_rate = round(matched_count / total_book_records * 100.0, 2) if total_book_records > 0 else 0.0
+        if all_book_exp_ids:
+            match_rate = round(len(matched_exp_ids) / len(all_book_exp_ids) * 100.0, 2)
+        else:
+            match_rate = round(matched_count / total_book_records * 100.0, 2) if total_book_records > 0 else 0.0
         consolidated_group_count = sum(1 for cnt in bank_stmt_ref_counts.values() if cnt >= 2)
+        split_payment_group_count = sum(1 for cnt in exp_ref_counts.values() if cnt >= 2)
 
         summary = {
             "book_total_cents": book_total_cents,
@@ -853,6 +874,7 @@ def get_bank_reconciliation(db_path: str | Path, batch_id: int) -> dict[str, Any
             "match_rate": match_rate,
             "is_balanced": bool(book_ok and bank_ok and diff_ok),
             "consolidated_group_count": consolidated_group_count,
+            "split_payment_group_count": split_payment_group_count,
             "fee_adjusted_count": fee_adjusted_count,
             "tax_adjusted_count": tax_adjusted_count,
         }

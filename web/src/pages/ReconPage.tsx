@@ -26,6 +26,7 @@ export function ReconPage({
   const [consolidated, setConsolidated] = useState(true);
   const [fuzzyParty, setFuzzyParty] = useState(true);
   const [taxRateMatch, setTaxRateMatch] = useState(true);
+  const [splitPaymentMatch, setSplitPaymentMatch] = useState(true);
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'DIFF' | 'MATCHED' | 'BOOK_ONLY' | 'BANK_ONLY' | 'AMOUNT_MISMATCH'>('DIFF');
   const [loading, setLoading] = useState(false);
   const [showGroups, setShowGroups] = useState(true);
@@ -52,6 +53,7 @@ export function ReconPage({
         feeToleranceYuan: feeNum.toFixed(2),
         enableFuzzyCounterparty: fuzzyParty,
         enableTaxRateMatching: taxRateMatch,
+        enableSplitPaymentMatching: splitPaymentMatch,
       });
       onUpdated(res);
       onToast('银企对账完成');
@@ -186,6 +188,18 @@ export function ReconPage({
             className="accent-[#0057FF]"
           />
           增值税价税合计匹配
+        </label>
+        <label
+          title="自动识别单笔报销由银行拆分为 2 笔及以上付款的 1 对 N 分批结算"
+          className="inline-flex items-center gap-1.5 text-xs text-[#0F172A] cursor-pointer"
+        >
+          <input
+            type="checkbox"
+            checked={splitPaymentMatch}
+            onChange={(e) => setSplitPaymentMatch(e.target.checked)}
+            className="accent-[#0057FF]"
+          />
+          分批付款核销 (1对N)
         </label>
       </div>
 
@@ -334,10 +348,15 @@ export function ReconPage({
                   </button>
                 ))}
               </div>
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2.5">
                 {(reconciliation.summary.tax_adjusted_count ?? 0) > 0 && (
                   <span className="text-xs text-[#0057FF] bg-[#EFF6FF] px-2.5 py-0.5 rounded-full tabular-nums">
                     含税匹配 {reconciliation.summary.tax_adjusted_count} 笔
+                  </span>
+                )}
+                {(reconciliation.summary.split_payment_group_count ?? 0) > 0 && (
+                  <span className="text-xs text-[#0057FF] bg-[#EFF6FF] px-2.5 py-0.5 rounded-full tabular-nums">
+                    分批核销 {reconciliation.summary.split_payment_group_count} 组
                   </span>
                 )}
                 <span
@@ -356,7 +375,7 @@ export function ReconPage({
                     <th className="px-4 py-2.5 text-left font-medium whitespace-nowrap">状态</th>
                     <th className="px-3 py-2.5 text-left font-medium whitespace-nowrap">凭证号</th>
                     <th className="px-3 py-2.5 text-left font-medium whitespace-nowrap">银行流水号</th>
-                    <th className="px-3 py-2.5 text-left font-medium">往来单位</th>
+                    <th className="px-3 py-2.5 text-left font-medium min-w-[110px] whitespace-nowrap">往来单位</th>
                     <th className="px-3 py-2.5 text-right font-medium whitespace-nowrap">账面金额</th>
                     <th className="px-3 py-2.5 text-right font-medium whitespace-nowrap">银行金额</th>
                     <th className="px-4 py-2.5 text-left font-medium">核对说明</th>

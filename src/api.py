@@ -879,6 +879,7 @@ def _format_reconciliation_response(
             is_balanced=bool(summary["is_balanced"]),
             dirty_bank_rows=dirty_bank_rows,
             consolidated_group_count=int(summary.get("consolidated_group_count", 0)),
+            split_payment_group_count=int(summary.get("split_payment_group_count", 0)),
             fee_adjusted_count=int(summary.get("fee_adjusted_count", 0)),
             tax_adjusted_count=int(summary.get("tax_adjusted_count", 0)),
         ),
@@ -918,6 +919,7 @@ async def reconcile_batch_with_bank(
     max_bundle_size: int = 5,
     enable_fuzzy_counterparty: bool = False,
     enable_tax_rate_matching: bool = False,
+    enable_split_payment_matching: bool = False,
     db_path: Path = Depends(get_db_path),
 ) -> ReconciliationResponse:
     """上传银行对账单 CSV，与指定批次账面流水执行银企对账并落库（默认参数 100% 兼容 v2.2）。"""
@@ -1003,16 +1005,20 @@ async def reconcile_batch_with_bank(
                 tmp_path.unlink(missing_ok=True)
 
     expenses = get_batch_expenses(db_path, batch_id)
-    recon_result = reconcile_ledger_and_bank(
-        expenses=expenses,
-        bank_txs=clean_bank_txs,
-        date_tolerance_days=date_tolerance_days,
-        fee_tolerance_cents=yuan_to_cents(fee_tolerance_yuan),
-        enable_consolidated_matching=enable_consolidated_matching,
-        max_bundle_size=max_bundle_size,
-        enable_fuzzy_counterparty=enable_fuzzy_counterparty,
-        enable_tax_rate_matching=enable_tax_rate_matching,
-    )
+    try:
+        recon_result = reconcile_ledger_and_bank(
+            expenses=expenses,
+            bank_txs=clean_bank_txs,
+            date_tolerance_days=date_tolerance_days,
+            fee_tolerance_cents=yuan_to_cents(fee_tolerance_yuan),
+            enable_consolidated_matching=enable_consolidated_matching,
+            max_bundle_size=max_bundle_size,
+            enable_fuzzy_counterparty=enable_fuzzy_counterparty,
+            enable_tax_rate_matching=enable_tax_rate_matching,
+            enable_split_payment_matching=enable_split_payment_matching,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"银企对账校验失败：{exc}") from exc
     save_bank_reconciliation(
         db_path=db_path,
         batch_id=batch_id,

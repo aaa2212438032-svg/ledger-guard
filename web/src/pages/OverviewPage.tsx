@@ -80,9 +80,13 @@ export function OverviewPage({
         for (const v of aVids) flaggedWholeVids.add(v);
       }
     }
+    const hasRealDates = expenses.some(
+      (e) => e.expense_date && !e.expense_date.startsWith('1970-01-01')
+    );
     const dayMap = new Map<string, { date: string; normal: number; risk: number }>();
     for (const e of expenses) {
       const dt = e.expense_date || '未知';
+      if (hasRealDates && dt.startsWith('1970-01-01')) continue;
       const cur = dayMap.get(dt) || { date: dt, normal: 0, risk: 0 };
       const yuan = (e.amount_cents ?? yuanToCents(e.amount)) / 100;
       const isRiskRow =
@@ -263,7 +267,7 @@ export function OverviewPage({
                 <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#EDF2F7" />
                 <XAxis
                   dataKey="date"
-                  interval={trendData.length <= 12 ? 0 : 'preserveStartEnd'}
+                  minTickGap={24}
                   tick={{ fill: '#94A3B8', fontSize: 10.5 }}
                   axisLine={{ stroke: '#E5EBF5' }}
                   tickLine={false}
