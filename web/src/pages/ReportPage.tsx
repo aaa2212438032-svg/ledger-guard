@@ -264,7 +264,9 @@ export function ReportPage({
                           <tr
                             key={item.finding_id}
                             onClick={() => {
-                              const vid = String(fd?.observation_rows?.[0]?.voucher_id || '');
+                              const obs = fd?.observation_rows?.[0];
+                              const obsVids = Array.isArray(obs?.voucher_ids) ? obs.voucher_ids : [];
+                              const vid = String(obsVids[0] || obs?.voucher_id || fd?.voucher_ids?.[0] || '');
                               if (vid) onSelectVoucher(vid);
                             }}
                             className="border-t border-[#F1F5F9] hover:bg-[#EFF6FF] cursor-pointer transition-colors"
@@ -292,6 +294,17 @@ export function ReportPage({
               </ul>
               <p className="text-xs text-[#64748B] leading-6">{structured.scope_and_limitations}</p>
             </section>
+
+            {report.report_markdown && (
+              <details className="border-t border-[#E2E8F0] pt-4">
+                <summary className="text-xs font-medium text-[#64748B] hover:text-[#0057FF] cursor-pointer select-none">
+                  查看完整报告原文（Markdown）
+                </summary>
+                <pre className="mt-3 p-4 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] whitespace-pre-wrap text-xs text-[#334155] font-sans leading-6 overflow-x-auto">
+                  {report.report_markdown}
+                </pre>
+              </details>
+            )}
           </div>
         ) : (
           <pre className="whitespace-pre-wrap text-sm text-[#0F172A] font-sans leading-7">

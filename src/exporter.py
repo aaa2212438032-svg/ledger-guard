@@ -19,23 +19,14 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-_RULE_DISPLAY: dict[str, tuple[str, str]] = {
-    "duplicate_claims": ("重复入账与报销", "高风险"),
-    "keyword_red_flags": ("摘要异常关键词", "高风险"),
-    "split_approvals": ("同日拆分规避审批", "中风险"),
-    "split_approvals_window": ("跨日拆分规避审批", "中风险"),
-    "near_threshold": ("卡线规避审批", "中风险"),
-    "amount_outliers": ("大额异常波动", "中风险"),
-    "timing_anomalies": ("非工作日及截止期异常", "中风险"),
-}
+from src.rule_registry import RULE_DISPLAY_META as _RULE_DISPLAY
+from src.rule_registry import sanitize_excel_text
 
 _STATUS_DISPLAY: dict[str, str] = {
     "PENDING": "待复核",
     "CONFIRMED": "确认为发现",
     "FALSE_POSITIVE": "已排除",
 }
-
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 _TITLE_FONT = Font(name="Microsoft YaHei", size=13, bold=True, color="0F172A")
 _META_FONT = Font(name="Microsoft YaHei", size=10, color="475569")
@@ -51,14 +42,6 @@ _THIN_BORDER = Border(
     bottom=Side(style="thin", color="CBD5E1"),
 )
 _MONEY_FMT = "#,##0.00"
-
-
-def sanitize_excel_text(val: Any) -> str:
-    """防御 Excel 公式注入：文本若以 = + - @ \\t \\r 开头，强制添加安全前缀。"""
-    text = str(val if val is not None else "")
-    if text and text[0] in _FORMULA_PREFIXES:
-        return f"'{text}"
-    return text
 
 
 def _to_dec(val: Any) -> Decimal:

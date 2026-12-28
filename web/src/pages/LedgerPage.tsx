@@ -30,11 +30,48 @@ export function LedgerPage({
     setExpandedKey(null);
   }, [batchId, deptFilter, catFilter, stateFilter, keyword, pageSize]);
 
-  const flaggedMap = useMemo(() => {
-    const map = new Map<string, VoucherQueueItem>();
-    for (const q of queue) map.set(q.voucher_id, q);
-    return map;
+  const { flaggedRowMap, flaggedVoucherMap } = useMemo(() => {
+    const rowMap = new Map<string, VoucherQueueItem>();
+    const voucherMap = new Map<string, VoucherQueueItem>();
+    for (const q of queue) {
+      let hasRowLevelMatch = false;
+      for (const a of q.alerts || []) {
+        const d = (a.details || {}) as Record<string, unknown>;
+        const rawVids = Array.isArray(d.voucher_ids)
+          ? d.voucher_ids.map(String)
+          : d.voucher_id
+          ? [String(d.voucher_id)]
+          : [q.voucher_id];
+        const rawRows = Array.isArray(d.row_numbers)
+          ? d.row_numbers.map(Number).filter(Number.isFinite)
+          : d.row_number !== undefined
+          ? [Number(d.row_number)].filter(Number.isFinite)
+          : [];
+
+        if (rawRows.length > 0) {
+          hasRowLevelMatch = true;
+          if (rawVids.length === rawRows.length) {
+            for (let i = 0; i < rawVids.length; i++) {
+              if (rawVids[i] === q.voucher_id) {
+                rowMap.set(`${q.voucher_id}#${rawRows[i]}`, q);
+              }
+            }
+          } else {
+            for (const rn of rawRows) {
+              rowMap.set(`${q.voucher_id}#${rn}`, q);
+            }
+          }
+        }
+      }
+      if (!hasRowLevelMatch) {
+        voucherMap.set(q.voucher_id, q);
+      }
+    }
+    return { flaggedRowMap: rowMap, flaggedVoucherMap: voucherMap };
   }, [queue]);
+
+  const getFlaggedItem = (e: ExpenseRecordItem): VoucherQueueItem | undefined =>
+    flaggedRowMap.get(`${e.voucher_id}#${e.row_number}`) ?? flaggedVoucherMap.get(e.voucher_id);
 
   const departments = useMemo(
     () => Array.from(new Set(expenses.map((e) => e.department).filter(Boolean))).sort(),
@@ -51,7 +88,7 @@ export function LedgerPage({
     return expenses.filter((e) => {
       if (deptFilter !== 'ALL' && e.department !== deptFilter) return false;
       if (catFilter !== 'ALL' && e.category !== catFilter) return false;
-      const isFlagged = flaggedMap.has(e.voucher_id);
+      const isFlagged = Boolean(getFlaggedItem(e));
       if (stateFilter === 'FLAGGED' && !isFlagged) return false;
       if (stateFilter === 'CLEAN' && isFlagged) return false;
       if (q) {
@@ -60,7 +97,7 @@ export function LedgerPage({
       }
       return true;
     });
-  }, [expenses, deptFilter, catFilter, stateFilter, keyword, flaggedMap]);
+  }, [expenses, deptFilter, catFilter, stateFilter, keyword, flaggedRowMap, flaggedVoucherMap]);
 
   const filteredTotalCents = useMemo(
     () => filtered.reduce((s, e) => s + (e.amount_cents ?? yuanToCents(e.amount)), 0),
@@ -75,7 +112,7 @@ export function LedgerPage({
   const handleExportCsv = () => {
     const header = ['行号', '凭证号', '日期', '部门', '费用类别', '往来单位', '金额', '摘要', '状态'];
     const lines = filtered.map((e) => {
-      const hit = flaggedMap.get(e.voucher_id);
+      const hit = getFlaggedItem(e);
       const status = hit ? hit.rule_labels.join('/') : '未见异常';
       return [
         e.row_number,
@@ -180,7 +217,7 @@ export function LedgerPage({
               ) : (
                 pagedRows.map((e) => {
                   const rowKey = `${e.voucher_id}-${e.row_number}`;
-                  const hit = flaggedMap.get(e.voucher_id);
+                  const hit = getFlaggedItem(e);
                   const isExpanded = expandedKey === rowKey;
                   return (
                     <Fragment key={rowKey}>

@@ -206,8 +206,13 @@ def build_audit_report_docx_bytes(report_payload: dict[str, Any]) -> bytes:
                     _format_header_row(ev_tbl.rows[0], ["凭证号", "日期", "往来单位", "金额"])
                     for idx, obs in enumerate(obs_rows[:10], start=1):
                         row = ev_tbl.rows[idx]
+                        raw_vids = obs.get("voucher_ids")
+                        if isinstance(raw_vids, list) and any(str(v).strip() for v in raw_vids):
+                            vid_txt = "、".join(str(v).strip() for v in raw_vids if str(v).strip())
+                        else:
+                            vid_txt = str(obs.get("voucher_id") or "—").strip() or "—"
                         vals = [
-                            str(obs.get("voucher_id") or "—"),
+                            vid_txt,
                             str(obs.get("date") or obs.get("expense_date") or "—"),
                             str(obs.get("vendor") or "—"),
                             _fmt_yuan(obs.get("amount", "0.00")),

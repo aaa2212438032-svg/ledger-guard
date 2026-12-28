@@ -367,10 +367,33 @@ def _try_parse_json_slots(raw_text: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) and ("findings" in parsed or "management_summary" in parsed) else None
 
 
+JSON_SLOTS_SYSTEM_PROMPT = """你是资深注册内部审计师，严格遵循《中国内部审计具体准则第 2201 号——审计报告》与 4C 审计发现法。请基于输入 JSON 中的确定性审计数据，仅返回一个合法的 JSON 对象（不要输出额外解释文字），用于填入系统已搭建好的结构化内部审计报告槽位。
+
+返回 JSON 格式必须严格如下：
+{
+  "management_summary": "一段严谨精炼的管理层摘要，准确引用 executive_summary 中的金额与占比。",
+  "findings": [
+    {
+      "finding_id": "F-01",
+      "title": "控制缺陷标题",
+      "criteria": "违反的内控审批、原始凭证或资金管理要求",
+      "cause": "流程执行、制度卡控或人员操作层面的具体原因",
+      "effect": "量化资金损失、税务合规或舞弊风险影响",
+      "recommendation": "可执行、可落地的分级整改建议"
+    }
+  ]
+}
+
+硬性禁令：
+1. 严禁重新计算、加总或编造任何金额、凭证号、行号与占比，仅直接引用输入 JSON 中已有的精确值；
+2. 严禁使用“脏数据”“口径”“降噪”“护栏”“幻觉”“高危/中危”“红旗词”等非审计专业词汇；
+3. finding_id 必须与输入 `structured_findings_summary` 一一对应。"""
+
+
 def _format_user_prompt_from_payload(payload: dict[str, Any]) -> str:
     json_text = json.dumps(payload, default=str, ensure_ascii=False, indent=2)
     return (
-        "请严格依据以下确定性审计 JSON 数据，按《中国内部审计具体准则第 2201 号》固定四段结构（标题统一使用 `####`）撰写正式中文内部审计报告正文：\n\n"
+        "请严格依据以下确定性审计 JSON 数据，仅输出符合规定格式的 JSON 槽位对象（包含 management_summary 与 findings 数组）：\n\n"
         f"```json\n{json_text}\n```"
     )
 
@@ -447,16 +470,16 @@ def generate_batch_report(
 
     # 模式 2 / 3：三层脱敏后外发（替换实体代号 + 剔除原始自由文本摘要）
     sanitizer = AuditSanitizer(strip_raw_notes=strip_raw_notes)
-    outbound_payload = sanitizer.sanitize_payload(
-        _build_audit_payload(
-            batch_info,
-            summary,
-            alerts,
-            expenses=expenses,
-            reconciliation=reconciliation,
-        )
+    raw_outbound_payload = _build_audit_payload(
+        batch_info,
+        summary,
+        alerts,
+        expenses=expenses,
+        reconciliation=reconciliation,
     )
-    system_prompt = SYSTEM_PROMPT
+    raw_outbound_payload["structured_findings_summary"] = audit_payload["structured_findings_summary"]
+    outbound_payload = sanitizer.sanitize_payload(raw_outbound_payload)
+    system_prompt = JSON_SLOTS_SYSTEM_PROMPT
     user_prompt = _format_user_prompt_from_payload(outbound_payload)
 
     raw_output = llm_client.generate_report(system_prompt, user_prompt)

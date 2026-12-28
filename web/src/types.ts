@@ -308,6 +308,7 @@ export interface AuditReportFinding {
   alert_ids: number[];
   group_count: number;
   voucher_count: number;
+  voucher_ids?: string[];
   sample_ratio_pct: string;
   total_finding_amount: string;
   criteria: string;

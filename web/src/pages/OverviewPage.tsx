@@ -272,7 +272,13 @@ export function OverviewPage({
                   tick={{ fill: '#94A3B8', fontSize: 11 }}
                   axisLine={false}
                   tickLine={false}
-                  tickFormatter={(v) => `¥${Math.round(Number(v) / 1000)}k`}
+                  tickFormatter={(v) => {
+                    const num = Number(v);
+                    if (!Number.isFinite(num) || num === 0) return '¥0';
+                    if (Math.abs(num) >= 10000) return `¥${(num / 10000).toFixed(1)}万`;
+                    if (Math.abs(num) >= 1000) return `¥${(num / 1000).toFixed(1)}k`;
+                    return `¥${Math.round(num)}`;
+                  }}
                 />
                 <Tooltip
                   formatter={(v: number, name: string) => [
