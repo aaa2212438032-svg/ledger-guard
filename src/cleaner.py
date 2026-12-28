@@ -9,10 +9,20 @@
 from __future__ import annotations
 
 import csv
+import unicodedata
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
+
+
+def _strip_invisible_chars(value: Any) -> str:
+    """去除首尾空白及全部隐形 Unicode 格式字符（如零宽空格 \\u200b、BOM \\ufeff、NBSP \\u00a0）。"""
+    if value is None:
+        return ""
+    text = str(value).replace("\u00a0", " ")
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    return text.strip()
 
 # 参与后续审计校验的关键字段
 REQUIRED_TEXT_FIELDS = (
@@ -48,6 +58,9 @@ _EXPENSE_HEADER_ALIASES: dict[str, str] = {
     "供应商": "vendor",
     "收款方": "vendor",
     "客商名称": "vendor",
+    "辅助核算-客商": "vendor",
+    "辅助核算": "vendor",
+    "客商": "vendor",
     "对方单位": "vendor",
     "金额": "amount",
     "报销金额": "amount",
@@ -88,19 +101,26 @@ def clean_rows(
     dirty_records: list[dict[str, Any]] = []
 
     for row_number, raw_row in raw_rows:
-        # 1. 统一清洗表头别名与文本字段：去掉首尾多余空格；缺失值统一转成空字符串
+        # 1. 统一清洗表头别名与文本字段：剥离隐形零宽字符与首尾空格；缺失值转空字符串
         cleaned = {
-            _normalize_expense_header(key): ("" if value is None else str(value).strip())
+            _normalize_expense_header(key): _strip_invisible_chars(value)
             for key, value in raw_row.items()
             if key is not None
         }
         voucher_id = cleaned.get("voucher_id", "")
         reasons: list[str] = []
 
-        # 2. 校验关键字段是否为空
+        # 2. 校验关键字段是否为空 + 真实日历日期校验（拦截 2026-02-30 等非法日历日期）
         for field in REQUIRED_TEXT_FIELDS:
             if not cleaned.get(field):
                 reasons.append(f"关键字段为空: {field}")
+
+        exp_date_val = cleaned.get("expense_date", "")
+        if exp_date_val:
+            try:
+                date.fromisoformat(exp_date_val)
+            except ValueError:
+                reasons.append(f"日期格式非法: {exp_date_val}")
 
         # 3. 校验金额字段（使用 Decimal 避免浮点误差，如 0.1 + 0.2 != 0.3）
         raw_amount = cleaned.get("amount", "")

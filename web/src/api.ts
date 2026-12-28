@@ -290,6 +290,7 @@ export async function uploadBankReconciliation(
     feeToleranceYuan: string;
     enableFuzzyCounterparty: boolean;
     enableTaxRateMatching?: boolean;
+    enableSplitPaymentMatching?: boolean;
   }
 ): Promise<ReconciliationResponse> {
   const params = new URLSearchParams({
@@ -298,6 +299,7 @@ export async function uploadBankReconciliation(
     fee_tolerance_yuan: opts.feeToleranceYuan,
     enable_fuzzy_counterparty: String(opts.enableFuzzyCounterparty),
     enable_tax_rate_matching: String(Boolean(opts.enableTaxRateMatching)),
+    enable_split_payment_matching: String(Boolean(opts.enableSplitPaymentMatching)),
   });
   const form = new FormData();
   form.append('file', file);

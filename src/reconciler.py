@@ -18,6 +18,8 @@
 from __future__ import annotations
 
 import csv
+import re
+import unicodedata
 from collections import defaultdict
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -122,21 +124,52 @@ def _normalize_bank_row(raw_row: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+_MEMO_LABELED_VOUCHER_RE = re.compile(
+    r"(?:凭证号|凭证字号|关联凭证|单据编号|报销单号|凭证|单号)\s*[:：#]?\s*([记银现转付收A-Za-z][A-Za-z0-9_-]{2,24})"
+)
+_MEMO_STANDALONE_VOUCHER_RE = re.compile(
+    r"(?<![A-Za-z0-9])([记银现转付收]-\d{4,6}-\d{2,6}|[VvSs]\d{4}-\d{3,6})(?![A-Za-z0-9])"
+)
+
+
+def _extract_ref_voucher_from_memo(memo: str) -> str:
+    """从网银附言/用途文本中保守提取内嵌的记账凭证号（防误伤纯日期或普通数字）。"""
+    text = str(memo or "").strip()
+    if not text:
+        return ""
+    m = _MEMO_LABELED_VOUCHER_RE.search(text)
+    if m:
+        return m.group(1).strip()
+    m2 = _MEMO_STANDALONE_VOUCHER_RE.search(text)
+    if m2:
+        return m2.group(1).strip()
+    return ""
+
+
+def _strip_invisible(text: Any) -> str:
+    if text is None:
+        return ""
+    cleaned = str(text).replace("\u00a0", " ")
+    return "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf").strip()
+
+
 def _clean_bank_raw_rows(
     raw_rows: list[tuple[int, dict[str, Any]]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """统一校验银行流水行列表，分离合法记录与问题记录（支持中文表头别名）。"""
+    """统一校验银行流水行列表，分离合法记录与问题记录（支持中文表头别名与附言凭证号提取）。"""
     clean_bank_txs: list[dict[str, Any]] = []
     dirty_bank_txs: list[dict[str, Any]] = []
 
     for row_number, orig_row in raw_rows:
         raw_row = _normalize_bank_row(orig_row)
-        bank_tx_id = str(raw_row.get("bank_tx_id") or "").strip()
-        tx_date = str(raw_row.get("tx_date") or "").strip()
-        counterparty = str(raw_row.get("counterparty") or "").strip()
-        raw_amount = str(raw_row.get("amount") or "").strip()
-        ref_voucher_id = str(raw_row.get("ref_voucher_id") or "").strip()
-        memo = str(raw_row.get("memo") or "").strip()
+        bank_tx_id = _strip_invisible(raw_row.get("bank_tx_id"))
+        tx_date = _strip_invisible(raw_row.get("tx_date"))
+        counterparty = _strip_invisible(raw_row.get("counterparty"))
+        raw_amount = _strip_invisible(raw_row.get("amount"))
+        ref_voucher_id = _strip_invisible(raw_row.get("ref_voucher_id"))
+        memo = _strip_invisible(raw_row.get("memo"))
+        if not ref_voucher_id and memo:
+            ref_voucher_id = _extract_ref_voucher_from_memo(memo)
 
         reasons: list[str] = []
         if not bank_tx_id:
@@ -377,8 +410,9 @@ def reconcile_ledger_and_bank(
     enable_fuzzy_counterparty: bool = False,
     enable_tax_rate_matching: bool = False,
     tax_rates: tuple[Decimal, ...] = DEFAULT_VAT_RATES,
+    enable_split_payment_matching: bool = False,
 ) -> dict[str, Any]:
-    """执行分层银企核销（含可选增值税价税合计识别与 N 对 1 合并核销），默认参数 100% 向后兼容。"""
+    """执行分层银企核销（含可选增值税价税合计、N 对 1 合并与 1 对 N 分批付款核销），默认参数 100% 向后兼容。"""
     if date_tolerance_days < 0:
         raise ValueError("date_tolerance_days 不能小于 0")
     if fee_tolerance_cents < 0:
@@ -397,6 +431,7 @@ def reconcile_ledger_and_bank(
     matched_bank_indices: set[int] = set()
     items: list[dict[str, Any]] = []
     consolidated_group_count = 0
+    split_payment_group_count = 0
     fee_adjusted_count = 0
     tax_adjusted_count = 0
 
@@ -434,7 +469,7 @@ def reconcile_ledger_and_bank(
         }
 
     # ------------------------------------------------------------------
-    # 第 1 轮：凭证号强匹配（ref_voucher_id == voucher_id，严格 1 对 1 核销）
+    # 第 1 轮：凭证号强匹配（ref_voucher_id == voucher_id，支持一证多行整证核销 + 1 对 1 回退）
     # ------------------------------------------------------------------
     voucher_to_exp_indices: dict[str, list[int]] = defaultdict(list)
     for exp_idx, exp in enumerate(expenses):
@@ -445,34 +480,78 @@ def reconcile_ledger_and_bank(
     for bank_idx, bank in enumerate(bank_txs):
         ref_vid = str(bank.get("ref_voucher_id") or "").strip()
         if not ref_vid:
+            extracted_vid = _extract_ref_voucher_from_memo(str(bank.get("memo") or ""))
+            if extracted_vid and extracted_vid in voucher_to_exp_indices:
+                ref_vid = extracted_vid
+        if not ref_vid:
             continue
-        candidate_list = voucher_to_exp_indices.get(ref_vid)
-        if not candidate_list:
+        raw_candidates = voucher_to_exp_indices.get(ref_vid)
+        if not raw_candidates:
             continue
-
-        exp_idx: int | None = None
-        while candidate_list:
-            idx = candidate_list.pop(0)
-            if idx not in matched_exp_indices:
-                exp_idx = idx
-                break
-        if exp_idx is None:
+        unmatched_for_vid = [idx for idx in raw_candidates if idx not in matched_exp_indices]
+        if not unmatched_for_vid:
             continue
 
+        b_cents = bank_cents_list[bank_idx]
+
+        # 优先判断一证多行整证合并付款核销
+        if len(unmatched_for_vid) >= 2:
+            sum_book_cents = sum(exp_cents_list[idx] for idx in unmatched_for_vid)
+            diff_total = sum_book_cents - b_cents
+            whole_matched_kind: str | None = None
+            whole_note_suffix = ""
+
+            if diff_total == 0:
+                whole_matched_kind = "exact"
+            else:
+                vat_hit = (
+                    _match_vat_rate(sum_book_cents, b_cents, tax_rates)
+                    if enable_tax_rate_matching
+                    else None
+                )
+                if vat_hit is not None:
+                    vat_rate, tax_cents, _ = vat_hit
+                    pct_int = int((vat_rate * Decimal("100")).quantize(Decimal("1")))
+                    whole_matched_kind = "vat"
+                    whole_note_suffix = f"，含增值税 {pct_int}% 进项税额 {_cents_to_yuan(tax_cents):.2f} 元"
+                elif fee_tolerance_cents > 0 and abs(diff_total) <= fee_tolerance_cents:
+                    whole_matched_kind = "fee"
+                    whole_note_suffix = f"，含小额手续费尾差 {abs(_cents_to_yuan(diff_total)):.2f} 元"
+
+            if whole_matched_kind is not None:
+                matched_bank_indices.add(bank_idx)
+                for idx in unmatched_for_vid:
+                    matched_exp_indices.add(idx)
+                if whole_matched_kind == "vat":
+                    tax_adjusted_count += 1
+                elif whole_matched_kind == "fee":
+                    fee_adjusted_count += 1
+
+                n_lines = len(unmatched_for_vid)
+                allocated_bank = 0
+                for pos, idx in enumerate(unmatched_for_vid):
+                    e_c = exp_cents_list[idx]
+                    if pos < n_lines - 1:
+                        share_bank = e_c
+                        allocated_bank += share_bank
+                    else:
+                        share_bank = b_cents - allocated_bank
+                    suffix = whole_note_suffix if pos == n_lines - 1 else ""
+                    note = f"凭证号整证核销 ({pos + 1}/{n_lines}，银行总付 ¥{_cents_to_yuan(b_cents):.2f}{suffix})"
+                    items.append(_make_pair_item("MATCHED", idx, bank_idx, e_c, share_bank, note))
+                continue
+
+        # 单行匹配逻辑（含一证多行但整证合计不匹配时的回退）
+        exp_idx = unmatched_for_vid[0]
         matched_exp_indices.add(exp_idx)
         matched_bank_indices.add(bank_idx)
 
         e_cents = exp_cents_list[exp_idx]
-        b_cents = bank_cents_list[bank_idx]
         diff_cents = e_cents - b_cents
 
         if diff_cents == 0:
             status = "MATCHED"
             note = "凭证号精准匹配"
-        elif fee_tolerance_cents > 0 and abs(diff_cents) <= fee_tolerance_cents:
-            status = "MATCHED"
-            fee_adjusted_count += 1
-            note = f"凭证号匹配（含小额手续费尾差 {abs(_cents_to_yuan(diff_cents)):.2f} 元）"
         else:
             vat_hit = (
                 _match_vat_rate(e_cents, b_cents, tax_rates)
@@ -485,6 +564,10 @@ def reconcile_ledger_and_bank(
                 status = "MATCHED"
                 tax_adjusted_count += 1
                 note = f"凭证号匹配（含增值税 {pct_int}% 进项税额 {_cents_to_yuan(tax_cents):.2f} 元）"
+            elif fee_tolerance_cents > 0 and abs(diff_cents) <= fee_tolerance_cents:
+                status = "MATCHED"
+                fee_adjusted_count += 1
+                note = f"凭证号匹配（含小额手续费尾差 {abs(_cents_to_yuan(diff_cents)):.2f} 元）"
             else:
                 status = "AMOUNT_MISMATCH"
                 direction = "多" if diff_cents > 0 else "少"
@@ -534,55 +617,7 @@ def reconcile_ledger_and_bank(
         )
 
     # ------------------------------------------------------------------
-    # 第 3 轮：1 对 1 小额手续费尾差匹配（仅当 fee_tolerance_cents > 0 时执行）
-    # ------------------------------------------------------------------
-    if fee_tolerance_cents > 0:
-        bank_by_party: dict[str, list[int]] = defaultdict(list)
-        for bank_idx in range(len(bank_txs)):
-            if bank_idx not in matched_bank_indices:
-                bank_by_party[bank_parties[bank_idx]].append(bank_idx)
-
-        rem_exps_r3 = [i for i in range(len(expenses)) if i not in matched_exp_indices]
-        rem_exps_r3.sort(
-            key=lambda i: (str(expenses[i].get("expense_date") or ""), int(expenses[i].get("row_number", i)))
-        )
-
-        for exp_idx in rem_exps_r3:
-            cands = bank_by_party.get(exp_parties[exp_idx])
-            if not cands:
-                continue
-            e_cents = exp_cents_list[exp_idx]
-            best_pair: tuple[int, int, int] | None = None  # (abs_diff, day_diff, bank_idx)
-
-            for bank_idx in cands:
-                if bank_idx in matched_bank_indices:
-                    continue
-                day_diff = abs((bank_dates[bank_idx] - exp_dates[exp_idx]).days)
-                if day_diff > date_tolerance_days:
-                    continue
-                abs_diff = abs(e_cents - bank_cents_list[bank_idx])
-                if 0 < abs_diff <= fee_tolerance_cents:
-                    cand_key = (abs_diff, day_diff, bank_idx)
-                    if best_pair is None or cand_key < best_pair:
-                        best_pair = cand_key
-
-            if best_pair is None:
-                continue
-
-            abs_diff, day_diff, bank_idx = best_pair
-            matched_exp_indices.add(exp_idx)
-            matched_bank_indices.add(bank_idx)
-            fee_adjusted_count += 1
-            note = (
-                f"对手方+日期容差匹配，含小额手续费尾差 "
-                f"{_cents_to_yuan(abs_diff):.2f} 元（相差 {day_diff} 天）"
-            )
-            items.append(
-                _make_pair_item("MATCHED", exp_idx, bank_idx, e_cents, bank_cents_list[bank_idx], note)
-            )
-
-    # ------------------------------------------------------------------
-    # 第 3.5 轮：1 对 1 增值税价税合计匹配（不含税账面 vs 含税银行实付，仅当 enable_tax_rate_matching=True）
+    # 第 3 轮：1 对 1 增值税价税合计匹配（优先于手续费容差，仅当 enable_tax_rate_matching=True）
     # ------------------------------------------------------------------
     if enable_tax_rate_matching:
         bank_by_party_vat: dict[str, list[int]] = defaultdict(list)
@@ -601,7 +636,6 @@ def reconcile_ledger_and_bank(
                 continue
             e_cents = exp_cents_list[exp_idx]
             best_vat: tuple[int, int, int, Decimal, int] | None = None
-            # (residual, day_diff, bank_idx, vat_rate, tax_cents)
 
             for bank_idx in cands:
                 if bank_idx in matched_bank_indices:
@@ -628,6 +662,54 @@ def reconcile_ledger_and_bank(
             note = (
                 f"往来单位+日期容差匹配，含增值税 {pct_int}% 进项税额 "
                 f"{_cents_to_yuan(tax_cents):.2f} 元（相差 {day_diff} 天）"
+            )
+            items.append(
+                _make_pair_item("MATCHED", exp_idx, bank_idx, e_cents, bank_cents_list[bank_idx], note)
+            )
+
+    # ------------------------------------------------------------------
+    # 第 3.5 轮：1 对 1 小额手续费尾差匹配（仅当 fee_tolerance_cents > 0 时执行）
+    # ------------------------------------------------------------------
+    if fee_tolerance_cents > 0:
+        bank_by_party: dict[str, list[int]] = defaultdict(list)
+        for bank_idx in range(len(bank_txs)):
+            if bank_idx not in matched_bank_indices:
+                bank_by_party[bank_parties[bank_idx]].append(bank_idx)
+
+        rem_exps_r3 = [i for i in range(len(expenses)) if i not in matched_exp_indices]
+        rem_exps_r3.sort(
+            key=lambda i: (str(expenses[i].get("expense_date") or ""), int(expenses[i].get("row_number", i)))
+        )
+
+        for exp_idx in rem_exps_r3:
+            cands = bank_by_party.get(exp_parties[exp_idx])
+            if not cands:
+                continue
+            e_cents = exp_cents_list[exp_idx]
+            best_pair: tuple[int, int, int] | None = None
+
+            for bank_idx in cands:
+                if bank_idx in matched_bank_indices:
+                    continue
+                day_diff = abs((bank_dates[bank_idx] - exp_dates[exp_idx]).days)
+                if day_diff > date_tolerance_days:
+                    continue
+                abs_diff = abs(e_cents - bank_cents_list[bank_idx])
+                if 0 < abs_diff <= fee_tolerance_cents:
+                    cand_key = (abs_diff, day_diff, bank_idx)
+                    if best_pair is None or cand_key < best_pair:
+                        best_pair = cand_key
+
+            if best_pair is None:
+                continue
+
+            abs_diff, day_diff, bank_idx = best_pair
+            matched_exp_indices.add(exp_idx)
+            matched_bank_indices.add(bank_idx)
+            fee_adjusted_count += 1
+            note = (
+                f"对手方+日期容差匹配，含小额手续费尾差 "
+                f"{_cents_to_yuan(abs_diff):.2f} 元（相差 {day_diff} 天）"
             )
             items.append(
                 _make_pair_item("MATCHED", exp_idx, bank_idx, e_cents, bank_cents_list[bank_idx], note)
@@ -723,6 +805,115 @@ def reconcile_ledger_and_bank(
                 items.append(_make_pair_item("MATCHED", exp_idx, bank_idx, e_cents, share_bank, note))
 
     # ------------------------------------------------------------------
+    # 第 4.5 轮：1 对 N 银行分批付款受限子集和核销（仅当 enable_split_payment_matching=True 时执行）
+    # ------------------------------------------------------------------
+    if enable_split_payment_matching:
+        bank_by_party_split: dict[str, list[int]] = defaultdict(list)
+        for bank_idx in range(len(bank_txs)):
+            if bank_idx not in matched_bank_indices:
+                bank_by_party_split[bank_parties[bank_idx]].append(bank_idx)
+
+        rem_exps_split = [i for i in range(len(expenses)) if i not in matched_exp_indices]
+        rem_exps_split.sort(
+            key=lambda i: (str(expenses[i].get("expense_date") or ""), int(expenses[i].get("row_number", i)))
+        )
+
+        for exp_idx in rem_exps_split:
+            if exp_idx in matched_exp_indices:
+                continue
+            party = exp_parties[exp_idx]
+            party_banks = bank_by_party_split.get(party)
+            if not party_banks:
+                continue
+
+            e_cents = exp_cents_list[exp_idx]
+            e_date = exp_dates[exp_idx]
+            max_single_bank = e_cents + (
+                int(_to_cents(_cents_to_yuan(e_cents) * Decimal("0.13"))) + 2
+                if enable_tax_rate_matching
+                else fee_tolerance_cents
+            )
+
+            raw_bcands: list[tuple[int, int, int]] = []  # (day_diff, bank_idx, bank_cents)
+            for bank_idx in party_banks:
+                if bank_idx in matched_bank_indices:
+                    continue
+                day_diff = abs((bank_dates[bank_idx] - e_date).days)
+                if day_diff > date_tolerance_days:
+                    continue
+                b_c = bank_cents_list[bank_idx]
+                if b_c < max_single_bank:
+                    raw_bcands.append((day_diff, bank_idx, b_c))
+
+            if len(raw_bcands) < 2:
+                continue
+
+            if len(raw_bcands) > _MAX_SUBSET_CANDIDATES:
+                raw_bcands.sort(key=lambda t: (t[0], -t[2], t[1]))
+                raw_bcands = raw_bcands[:_MAX_SUBSET_CANDIDATES]
+
+            dfs_bcands = sorted(((t[1], t[2]) for t in raw_bcands), key=lambda pair: (-pair[1], pair[0]))
+
+            matched_kind = "exact"
+            vat_pct_int = 0
+            chosen_banks = _find_subset_match(dfs_bcands, e_cents, max_bundle_size, tolerance_cents=0)
+
+            if chosen_banks is None and enable_tax_rate_matching:
+                e_yuan = _cents_to_yuan(e_cents)
+                for rate in tax_rates:
+                    vat_target = _to_cents(e_yuan * (Decimal("1") + rate))
+                    hit = _find_subset_match(
+                        dfs_bcands, vat_target, max_bundle_size, tolerance_cents=_VAT_ROUNDING_TOLERANCE_CENTS
+                    )
+                    if hit is not None and len(hit) >= 2:
+                        chosen_banks = hit
+                        matched_kind = "vat"
+                        vat_pct_int = int((rate * Decimal("100")).quantize(Decimal("1")))
+                        break
+
+            if chosen_banks is None and fee_tolerance_cents > 0:
+                hit = _find_subset_match(dfs_bcands, e_cents, max_bundle_size, tolerance_cents=fee_tolerance_cents)
+                if hit is not None and len(hit) >= 2:
+                    chosen_banks = hit
+                    matched_kind = "fee"
+
+            if chosen_banks is None or len(chosen_banks) < 2:
+                continue
+
+            matched_exp_indices.add(exp_idx)
+            for b_idx in chosen_banks:
+                matched_bank_indices.add(b_idx)
+
+            split_payment_group_count += 1
+            ordered_banks = sorted(chosen_banks, key=lambda i: int(bank_txs[i].get("row_number", i)))
+            n_parts = len(ordered_banks)
+            sum_bank = sum(bank_cents_list[i] for i in ordered_banks)
+            total_diff = e_cents - sum_bank
+            if matched_kind == "vat":
+                tax_adjusted_count += 1
+            elif matched_kind == "fee" and total_diff != 0:
+                fee_adjusted_count += 1
+
+            # 严格财务分摊：前 N-1 笔按银行实付分摊账面额，最后 1 笔承接剩余尾差，确保 SUM(book) == e_cents
+            allocated_book = 0
+            for pos, b_idx in enumerate(ordered_banks):
+                b_c = bank_cents_list[b_idx]
+                if pos < n_parts - 1:
+                    share_book = min(b_c, max(0, e_cents - allocated_book))
+                    allocated_book += share_book
+                else:
+                    share_book = e_cents - allocated_book
+
+                suffix = ""
+                if pos == n_parts - 1:
+                    if matched_kind == "vat":
+                        suffix = f"，含增值税 {vat_pct_int}% 进项税额 {abs(_cents_to_yuan(total_diff)):.2f} 元"
+                    elif total_diff != 0:
+                        suffix = f"，含小额手续费尾差 {abs(_cents_to_yuan(total_diff)):.2f} 元"
+                note = f"1对N分批付款核销 ({pos + 1}/{n_parts}，账面总额 ¥{_cents_to_yuan(e_cents):.2f}{suffix})"
+                items.append(_make_pair_item("MATCHED", exp_idx, b_idx, share_book, b_c, note))
+
+    # ------------------------------------------------------------------
     # 收尾差异归类（BOOK_ONLY / BANK_ONLY）
     # ------------------------------------------------------------------
     for exp_idx, exp in enumerate(expenses):
@@ -813,7 +1004,8 @@ def reconcile_ledger_and_bank(
     assert is_balanced, "银企对账财务勾稽恒等式校验失败"
 
     if len(expenses) > 0:
-        match_rate = round(len(matched_items) / len(expenses) * 100.0, 2)
+        matched_book_count = max(0, len(expenses) - len(mismatch_items) - len(book_only_items))
+        match_rate = round(matched_book_count / len(expenses) * 100.0, 2)
     else:
         match_rate = 100.0 if len(bank_txs) == 0 else 0.0
 
@@ -837,6 +1029,7 @@ def reconcile_ledger_and_bank(
         "match_rate": match_rate,
         "is_balanced": is_balanced,
         "consolidated_group_count": consolidated_group_count,
+        "split_payment_group_count": split_payment_group_count,
         "fee_adjusted_count": fee_adjusted_count,
         "tax_adjusted_count": tax_adjusted_count,
     }

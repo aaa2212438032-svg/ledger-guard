@@ -254,6 +254,7 @@ export interface ReconciliationSummary {
   is_balanced: boolean;
   dirty_bank_rows: number;
   consolidated_group_count: number;
+  split_payment_group_count?: number;
   fee_adjusted_count: number;
   tax_adjusted_count?: number;
 }
@@ -308,6 +309,7 @@ export interface AuditReportFinding {
   alert_ids: number[];
   group_count: number;
   voucher_count: number;
+  voucher_ids?: string[];
   sample_ratio_pct: string;
   total_finding_amount: string;
   criteria: string;

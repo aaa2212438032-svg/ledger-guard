@@ -55,7 +55,23 @@ _EXPENSE_ALIASES: dict[str, tuple[str, ...]] = {
     "expense_date": ("expense_date", "日期", "记账日期", "报销日期", "发生日期", "业务日期", "凭证日期", "制单日期", "date", "posting_date"),
     "department": ("department", "部门", "费用部门", "所属部门", "成本中心", "承担部门", "部门名称", "dept", "cost_center"),
     "category": ("category", "费用类别", "科目", "科目名称", "费用类型", "项目类别", "费用项目", "明细科目", "会计科目", "expense_type"),
-    "vendor": ("vendor", "往来单位", "供应商", "收款方", "客商名称", "对方单位", "商户名称", "收款单位", "对方户名", "supplier", "merchant"),
+    "vendor": (
+        "vendor",
+        "往来单位",
+        "供应商",
+        "收款方",
+        "客商名称",
+        "辅助核算-客商",
+        "往来客商",
+        "辅助核算",
+        "客商",
+        "对方单位",
+        "商户名称",
+        "收款单位",
+        "对方户名",
+        "supplier",
+        "merchant",
+    ),
     "amount": ("amount", "金额", "报销金额", "本币金额", "发生额", "含税金额", "实报金额", "金额(元)", "金额（元）", "total_amount"),
     "debit_amount": ("debit_amount", "借方金额", "借方发生额", "借方", "支出金额", "支出", "debit"),
     "credit_amount": ("credit_amount", "贷方金额", "贷方发生额", "贷方", "收入金额", "冲回金额", "credit"),
@@ -74,13 +90,19 @@ _BANK_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 _SUMMARY_KEYWORDS: tuple[str, ...] = (
+    "本年累计",
+    "年度累计",
+    "本月合计",
+    "本期合计",
+    "季度小计",
+    "过次页",
+    "承前页",
+    "总合计",
+    "总计",
     "合计",
     "小计",
-    "总计",
-    "本月合计",
-    "本年累计",
-    "本期合计",
     "累计",
+    "财务总监",
     "制表人",
     "审批人",
     "审核人",
@@ -88,6 +110,24 @@ _SUMMARY_KEYWORDS: tuple[str, ...] = (
     "打印日期",
 )
 _SUMMARY_COUNT_RE = re.compile(r"共\s*\d+\s*笔")
+
+
+def _summary_total_priority(label: str) -> int:
+    """汇总行作为原表总合计（source_total）的优先级：本年累计/总计 > 合计 > 月度/季度小计 > 过次页。"""
+    if label in ("本年累计", "年度累计", "总合计", "总计"):
+        return 4
+    if label == "合计":
+        return 3
+    if label in ("本月合计", "本期合计", "季度小计", "小计", "累计"):
+        return 2
+    if label in ("过次页", "承前页"):
+        return 1
+    return 0
+
+
+def _strip_invisible(text: str) -> str:
+    """剥离全部隐形 Unicode 格式控制字符（如零宽空格 \\u200b、BOM \\ufeff）与不间断空格 \\u00a0。"""
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf").replace("\u00a0", " ")
 
 
 def _clean_text(val: Any) -> str:
@@ -109,7 +149,7 @@ def _clean_text(val: Any) -> str:
         return format(Decimal(str(val)), "f")
     if isinstance(val, Decimal):
         return format(val, "f")
-    text = unicodedata.normalize("NFKC", str(val)).strip()
+    text = unicodedata.normalize("NFKC", _strip_invisible(str(val))).strip()
     return text
 
 
@@ -122,10 +162,10 @@ def normalize_id_str(raw: Any) -> str:
 
 
 def normalize_amount_str(raw: Any) -> str | None:
-    """归一化财务金额字符串为精确 Decimal 字符串，支持货币符号、千分位、括号负数、尾置负号。"""
+    """归一化财务金额字符串为精确 Decimal 字符串，支持货币符号、千分位、括号负数、尾置负号与零宽字符清洗。"""
     if raw is None:
         return None
-    text = unicodedata.normalize("NFKC", str(raw)).strip()
+    text = unicodedata.normalize("NFKC", _strip_invisible(str(raw))).strip()
     if not text or text in ("-", "--", "—", "N/A", "n/a", "null", "None"):
         return None
 
@@ -170,7 +210,7 @@ def normalize_date_str(raw: Any) -> str | None:
     if isinstance(raw, date):
         return raw.isoformat()
 
-    text = unicodedata.normalize("NFKC", str(raw)).strip()
+    text = unicodedata.normalize("NFKC", _strip_invisible(str(raw))).strip()
     if not text:
         return None
 
@@ -404,13 +444,17 @@ def read_tabular_sheets(file_bytes: bytes, filename: str = "") -> dict[str, Any]
                 rows.pop()
             sheets.append({"name": str(sh.name), "rows": rows, "has_merged_cells": False, "score": _score_sheet_rows(rows)})
 
-    # 4. 文本表格 (.csv / .tsv / .txt)
+    # 4. 文本表格 (.csv / .tsv / .txt) —— 遇未闭合双引号（如 15"显示器）自动降级 QUOTE_NONE 容错解析
     else:
         text, enc = _decode_text_bytes(file_bytes)
         delim = _detect_delimiter(text, filename)
         detected_format = "tsv" if delim == "\t" else f"csv({enc})"
-        reader = csv.reader(io.StringIO(text), delimiter=delim)
-        rows = [[_clean_text(c) for c in row] for row in reader]
+        try:
+            reader = csv.reader(io.StringIO(text), delimiter=delim)
+            rows = [[_clean_text(c) for c in row] for row in reader]
+        except csv.Error:
+            reader = csv.reader(io.StringIO(text), delimiter=delim, quoting=csv.QUOTE_NONE)
+            rows = [[_clean_text(c) for c in row] for row in reader]
         while rows and not any(c.strip() for c in rows[-1]):
             rows.pop()
         sheets.append({"name": "默认工作表", "rows": rows, "has_merged_cells": False, "score": _score_sheet_rows(rows)})
@@ -616,6 +660,13 @@ def extract_mapped_rows_and_summaries(
     summary_rows: list[dict[str, Any]] = []
     parsed_total = Decimal("0.00")
     source_total: Decimal | None = None
+    best_source_priority = 0
+
+    has_vid_col = "voucher_id" in col_idx_map
+    has_date_col = "expense_date" in col_idx_map
+    has_dept_col = "department" in col_idx_map
+    last_vid = ""
+    last_dt = ""
 
     for r_idx in range(header_row_index + 1, len(rows)):
         row_vals = rows[r_idx]
@@ -640,8 +691,14 @@ def extract_mapped_rows_and_summaries(
                     "amount": format(amt_dec, "f") if amt_dec is not None else "",
                 }
             )
-            if amt_dec is not None and label in ("合计", "总计", "本月合计", "本期合计"):
+            prio = _summary_total_priority(label)
+            if amt_dec is not None and prio >= 2 and prio >= best_source_priority:
+                best_source_priority = prio
                 source_total = amt_dec
+            # 遇到月度/年度汇总行时重置向下继承状态，避免跨月误继承
+            if prio >= 2:
+                last_vid = ""
+                last_dt = ""
             continue
 
         amt_str = _row_amount_str(row_vals)
@@ -652,10 +709,33 @@ def extract_mapped_rows_and_summaries(
             pass
 
         if file_kind == "expense":
-            vid = normalize_id_str(_cell(row_vals, "voucher_id")) or f"ROW-{excel_row_no}"
+            raw_vid = normalize_id_str(_cell(row_vals, "voucher_id"))
             dt_raw = _cell(row_vals, "expense_date")
-            dt_val = normalize_date_str(dt_raw) or dt_raw or "1970-01-01"
-            dept = _cell(row_vals, "department") or "未指定部门"
+            norm_dt = normalize_date_str(dt_raw)
+
+            # 用友/金蝶序时账「未合并多行续行」向下继承：
+            # 当凭证号列与日期列均已映射，且本行两者同时为空、具备有效金额、且上一行有合法凭证与日期时自动沿用
+            if has_vid_col and has_date_col and not raw_vid and not dt_raw and last_vid and last_dt and amt_str:
+                vid = last_vid
+                dt_val = last_dt
+            else:
+                if has_vid_col:
+                    # 凭证号列存在但仅凭证号缺失（有日期等）时保留空串交由 cleaner 隔离为脏行
+                    vid = raw_vid
+                else:
+                    vid = raw_vid or f"ROW-{excel_row_no}"
+
+                if has_date_col:
+                    dt_val = norm_dt or dt_raw
+                else:
+                    dt_val = norm_dt or dt_raw or "1970-01-01"
+
+                if raw_vid:
+                    last_vid = raw_vid
+                    if norm_dt:
+                        last_dt = norm_dt
+
+            dept = _cell(row_vals, "department") if has_dept_col else (_cell(row_vals, "department") or "未指定部门")
             cat = _cell(row_vals, "category") or "未分类"
             vendor = _cell(row_vals, "vendor") or "未注明往来单位"
             note = _cell(row_vals, "note")

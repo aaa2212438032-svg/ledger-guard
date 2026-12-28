@@ -181,7 +181,7 @@ app.add_middleware(
         "http://127.0.0.1:5173",
     ],
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -611,6 +611,9 @@ async def upload_and_audit_csv(
             "enable_near_threshold": enable_near_threshold,
             "near_threshold_min_count": near_threshold_min_count,
             "whitelist_exempt_count": whitelist_exempt_count,
+            "has_vendor": True,
+            "has_date": True,
+            "has_note": True,
         },
     )
     saved_alerts = get_batch_alerts(db_path, batch_id)
@@ -876,6 +879,7 @@ def _format_reconciliation_response(
             is_balanced=bool(summary["is_balanced"]),
             dirty_bank_rows=dirty_bank_rows,
             consolidated_group_count=int(summary.get("consolidated_group_count", 0)),
+            split_payment_group_count=int(summary.get("split_payment_group_count", 0)),
             fee_adjusted_count=int(summary.get("fee_adjusted_count", 0)),
             tax_adjusted_count=int(summary.get("tax_adjusted_count", 0)),
         ),
@@ -915,6 +919,7 @@ async def reconcile_batch_with_bank(
     max_bundle_size: int = 5,
     enable_fuzzy_counterparty: bool = False,
     enable_tax_rate_matching: bool = False,
+    enable_split_payment_matching: bool = False,
     db_path: Path = Depends(get_db_path),
 ) -> ReconciliationResponse:
     """上传银行对账单 CSV，与指定批次账面流水执行银企对账并落库（默认参数 100% 兼容 v2.2）。"""
@@ -1000,16 +1005,20 @@ async def reconcile_batch_with_bank(
                 tmp_path.unlink(missing_ok=True)
 
     expenses = get_batch_expenses(db_path, batch_id)
-    recon_result = reconcile_ledger_and_bank(
-        expenses=expenses,
-        bank_txs=clean_bank_txs,
-        date_tolerance_days=date_tolerance_days,
-        fee_tolerance_cents=yuan_to_cents(fee_tolerance_yuan),
-        enable_consolidated_matching=enable_consolidated_matching,
-        max_bundle_size=max_bundle_size,
-        enable_fuzzy_counterparty=enable_fuzzy_counterparty,
-        enable_tax_rate_matching=enable_tax_rate_matching,
-    )
+    try:
+        recon_result = reconcile_ledger_and_bank(
+            expenses=expenses,
+            bank_txs=clean_bank_txs,
+            date_tolerance_days=date_tolerance_days,
+            fee_tolerance_cents=yuan_to_cents(fee_tolerance_yuan),
+            enable_consolidated_matching=enable_consolidated_matching,
+            max_bundle_size=max_bundle_size,
+            enable_fuzzy_counterparty=enable_fuzzy_counterparty,
+            enable_tax_rate_matching=enable_tax_rate_matching,
+            enable_split_payment_matching=enable_split_payment_matching,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"银企对账校验失败：{exc}") from exc
     save_bank_reconciliation(
         db_path=db_path,
         batch_id=batch_id,
@@ -1497,6 +1506,9 @@ async def ingest_commit(
             "enable_near_threshold": enable_near_threshold,
             "near_threshold_min_count": near_threshold_min_count,
             "whitelist_exempt_count": whitelist_exempt_count,
+            "has_vendor": has_vendor,
+            "has_date": has_date,
+            "has_note": has_note,
         },
     )
     saved_alerts = get_batch_alerts(db_path, batch_id)
@@ -1650,7 +1662,33 @@ def reaudit_existing_batch(
     if payload.outlier_method not in ("iqr", "log_iqr"):
         raise HTTPException(status_code=400, detail="outlier_method 仅支持 'iqr' 或 'log_iqr'")
 
-    active_records = get_batch_expenses(db_path, batch_id)
+    meta = get_batch_metadata(db_path, batch_id)
+    prev_params = meta.get("audit_params") or {}
+    has_vendor = bool(prev_params.get("has_vendor", True))
+    has_date = bool(prev_params.get("has_date", True))
+    has_note = bool(prev_params.get("has_note", True))
+
+    paired_orig_keys: set[tuple[str, int]] = set()
+    for pair in meta.get("reversal_pairs") or []:
+        orig_vid = str(pair.get("original_voucher_id") or "").strip()
+        orig_row = pair.get("original_row_number")
+        if orig_vid and orig_row is not None:
+            try:
+                paired_orig_keys.add((orig_vid, int(orig_row)))
+            except (TypeError, ValueError):
+                pass
+
+    raw_expenses = get_batch_expenses(db_path, batch_id)
+    if paired_orig_keys:
+        active_records = [
+            rec
+            for rec in raw_expenses
+            if (str(rec.get("voucher_id") or "").strip(), int(rec.get("row_number", -1)))
+            not in paired_orig_keys
+        ]
+    else:
+        active_records = raw_expenses
+
     storage_alerts, whitelist_exempt_count = _run_audit_rules_pipeline(
         db_path,
         active_records,
@@ -1666,6 +1704,9 @@ def reaudit_existing_batch(
         exempt_travel_weekend=payload.exempt_travel_weekend,
         enable_near_threshold=payload.enable_near_threshold,
         near_threshold_min_count=payload.near_threshold_min_count,
+        has_vendor=has_vendor,
+        has_date=has_date,
+        has_note=has_note,
     )
     saved_alerts = replace_batch_alerts(db_path, batch_id, storage_alerts)
     params_dict = {
@@ -1682,6 +1723,9 @@ def reaudit_existing_batch(
         "enable_near_threshold": payload.enable_near_threshold,
         "near_threshold_min_count": payload.near_threshold_min_count,
         "whitelist_exempt_count": whitelist_exempt_count,
+        "has_vendor": has_vendor,
+        "has_date": has_date,
+        "has_note": has_note,
     }
     save_batch_metadata(db_path, batch_id, audit_params=params_dict)
     return ReauditBatchResponse(
