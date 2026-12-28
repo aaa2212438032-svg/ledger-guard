@@ -1,0 +1,22 @@
+services:
+  ledgerguard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ledgerguard
+    ports:
+      - "8000:8000"
+    environment:
+      # Optional: leave blank to run 100% offline with deterministic standard audit reports
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+      LLM_BASE_URL: "${LLM_BASE_URL:-https://api.deepseek.com}"
+      LLM_MODEL: "${LLM_MODEL:-deepseek-chat}"
+      LOCAL_LLM_BASE_URL: "${LOCAL_LLM_BASE_URL:-}"
+      LOCAL_LLM_MODEL: "${LOCAL_LLM_MODEL:-}"
+      LOCAL_LLM_API_KEY: "${LOCAL_LLM_API_KEY:-local-no-key}"
+    volumes:
+      - ledgerguard_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  ledgerguard_data:
