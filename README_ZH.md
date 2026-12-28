@@ -22,20 +22,20 @@
 **LedgerGuard（账本守卫）** 是一套面向企业内审实务的计算机辅助审计工作台（CAATs）。覆盖「多格式不规范账表解析与表内试算 → 6 大确定性反舞弊及异常测试程序 → 银企多层交叉核销（增值税价税合计 / 手续费容差 / N 对 1 合并付款 / 1 对 N 分批付款）→ 人工复核与不可变轨迹留痕 → 分部门隔离《审计问询单》、4 页签 Excel 审计工作底稿与 Word（`.docx`）专项内部审计报告导出 → 审计级软归档」全流程，**不配置任何大模型密钥亦可 100% 离线完整运行**。
 
 <p align="center">
-  <img src="docs/assets/overview.png" alt="LedgerGuard 内部审计概览看板" width="100%" />
+  <img src="docs/assets/demo.gif" alt="LedgerGuard 工作台全流程动态演示" width="100%" />
 </p>
 
-<details open>
-<summary><b>更多作业界面预览（分屏疑点复核台 · 银企对账核验 · 专项内部审计报告）</b></summary>
+<details>
+<summary><b>查看高清静态截图（概览 · 分屏疑点复核台 · 银企对账核验 · 专项内部审计报告）</b></summary>
 <br />
 
-| 疑点调查与复核工作台 | 银企多层交叉核销 |
+| 内部审计概览看板 | 疑点调查与复核工作台 |
 | :---: | :---: |
-| <img src="docs/assets/review.png" alt="疑点调查与复核工作台" width="100%" /> | <img src="docs/assets/reconciliation.png" alt="银企多层交叉核销" width="100%" /> |
+| <img src="docs/assets/overview.png" alt="LedgerGuard 内部审计概览看板" width="100%" /> | <img src="docs/assets/review.png" alt="疑点调查与复核工作台" width="100%" /> |
 
-| 专项内部审计报告与支持性证据索引 |
-| :---: |
-| <img src="docs/assets/report.png" alt="专项内部审计报告与支持性证据索引" width="92%" /> |
+| 银企多层交叉核销 | 专项内部审计报告与证据索引 |
+| :---: | :---: |
+| <img src="docs/assets/reconciliation.png" alt="银企多层交叉核销" width="100%" /> | <img src="docs/assets/report.png" alt="专项内部审计报告与支持性证据索引" width="100%" /> |
 
 </details>
 
@@ -119,6 +119,8 @@ docker compose up --build
 
 浏览器打开 **`http://localhost:8000`** 即可使用（接口文档位于 `http://localhost:8000/docs`）。
 无需配置 API Key，点击侧边栏底部 **「载入演示样本」** 或直接导入 `.xlsx` / `.xls` / `.csv` / `.tsv` 账表即可体验全流程。
+
+> **云端在线 Demo 部署**：仓库已附带 [`render.yaml`](render.yaml) 蓝图文件，可在 [Render](https://render.com) 上直接通过 Docker 运行时一键部署纯离线演示站（自动适配动态 `$PORT` 与 `/health` 健康检查）。
 
 ### 方式二：本地源码运行（Python 3.11+ & Node.js 20+）
 

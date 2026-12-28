@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: ledgerguard-demo
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      # Demo runs 100% offline with zero LLM API key required
+      - key: LEDGER_GUARD_DB_PATH
+        value: /tmp/ledger_guard_demo.db
+      - key: LLM_API_KEY
+        value: ""

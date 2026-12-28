@@ -22,20 +22,20 @@ English | [简体中文](README_ZH.md)
 **LedgerGuard** is a full-stack Computer-Assisted Audit Tools (CAATs) workbench built for corporate internal audit teams. It ingests messy real-world accounting spreadsheets, runs deterministic anti-fraud rules, executes multi-round bank-to-book reconciliation (including VAT tax-inclusive matching, N-to-1 consolidated payments, and 1-to-N split payments), tracks immutable human review trails, and exports isolated department inquiry sheets, 4-tab Excel audit workpapers, and formal Word (`.docx`) audit reports — **working 100% offline with zero LLM API key required**.
 
 <p align="center">
-  <img src="docs/assets/overview.png" alt="LedgerGuard Audit Overview Dashboard" width="100%" />
+  <img src="docs/assets/demo.gif" alt="LedgerGuard Interactive Workbench Walkthrough" width="100%" />
 </p>
 
-<details open>
-<summary><b>More Workbench Views (Split-Pane Investigation · Bank Reconciliation · Structured Audit Report)</b></summary>
+<details>
+<summary><b>Static High-Res Screenshots (Overview · Investigation · Bank Reconciliation · Audit Report)</b></summary>
 <br />
 
-| Investigation & Review Workbench | Multi-Round Bank Reconciliation |
+| Audit Overview Dashboard | Investigation & Review Workbench |
 | :---: | :---: |
-| <img src="docs/assets/review.png" alt="Split-pane Alert Investigation Workbench" width="100%" /> | <img src="docs/assets/reconciliation.png" alt="Bank-to-Book Reconciliation" width="100%" /> |
+| <img src="docs/assets/overview.png" alt="LedgerGuard Audit Overview Dashboard" width="100%" /> | <img src="docs/assets/review.png" alt="Split-pane Alert Investigation Workbench" width="100%" /> |
 
-| Structured Internal Audit Report & Evidence Index |
-| :---: |
-| <img src="docs/assets/report.png" alt="Structured Internal Audit Report" width="92%" /> |
+| Multi-Round Bank Reconciliation | Structured Internal Audit Report |
+| :---: | :---: |
+| <img src="docs/assets/reconciliation.png" alt="Bank-to-Book Reconciliation" width="100%" /> | <img src="docs/assets/report.png" alt="Structured Internal Audit Report" width="100%" /> |
 
 </details>
 
@@ -119,6 +119,8 @@ docker compose up --build
 
 Open **`http://localhost:8000`** in your browser (API docs at `http://localhost:8000/docs`).
 No API key is required — click **「载入演示样本」** in the bottom-left sidebar or upload your own `.xlsx` / `.xls` / `.csv` / `.tsv` files immediately.
+
+> **Cloud Demo Deployment**: A ready-to-use [`render.yaml`](render.yaml) Blueprint is included for one-click deployment on [Render](https://render.com) (Docker runtime with dynamic `$PORT`, `/health` check, and zero-key offline demo mode).
 
 ### Option B: Local Development (Python 3.11+ & Node.js 20+)
 
