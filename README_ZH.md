@@ -68,20 +68,13 @@
 
 ## 系统架构
 
-```mermaid
-flowchart LR
-    WEB["React 18 + TypeScript 审计工作台\n(web/ · Vite 分包构建 + 全列表分页)"] -- "HTTP REST API" --> API["FastAPI 应用装配层\n(src/api.py + src/deps.py)"]
-    API --> ROUTERS["6 大领域路由器\n(system · ingest · batches · reconcile · reports · rules_config)"]
-    ROUTERS --> INGEST["万能账表解析与清洗\n(universal_ingest.py · cleaner.py)"]
-    INGEST --> RULES["确定性审计规则引擎\n(rules.py · normalizer.py · rule_registry.py)"]
-    ROUTERS --> RECON["银企五层核销引擎\n(reconciler.py · 增值税 · 手续费 · N对1/1对N)"]
-    RULES --> DB["SQLite WAL 持久化\n(storage.py · 整数分 · 软归档 · 只追加留痕)"]
-    RECON --> DB
-    DB --> EXPORT["底稿、问询单与 Word 导出\n(workpaper.py · exporter.py · report_docx.py)"]
-    DB --> REPORT["结构化报告与核验层\n(audit_report_builder.py · privacy.py · fact_verifier.py)"]
-    EXPORT -- ".xlsx / .zip / .docx" --> WEB
-    REPORT -- "纯离线 / 三层脱敏润色 + 事实核验" --> WEB
-```
+<p align="center">
+  <img src="docs/assets/architecture.png" alt="LedgerGuard 系统架构与评测验证总览" width="100%" />
+</p>
+
+<p align="center">
+  <sub>可编辑矢量源：<a href="docs/assets/architecture.svg"><code>docs/assets/architecture.svg</code></a> · 复现脚本：<a href="scripts/generate_architecture_figure.py"><code>scripts/generate_architecture_figure.py</code></a>（遵循 <code>nature-figure-design</code> v0.1.0-stem 零框极简编辑规范）</sub>
+</p>
 
 ---
 

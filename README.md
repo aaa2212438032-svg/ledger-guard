@@ -68,20 +68,13 @@ Most AI-finance demos dump raw CSVs into an LLM prompt and hope the model doesn'
 
 ## System Architecture
 
-```mermaid
-flowchart LR
-    WEB["React 18 + TypeScript SPA\n(web/ · Vite Split Chunks + Paginated Views)"] -- "REST API" --> API["FastAPI App Entry\n(src/api.py + src/deps.py)"]
-    API --> ROUTERS["6 Domain Routers\n(system · ingest · batches · reconcile · reports · rules_config)"]
-    ROUTERS --> INGEST["Universal Ingest & Cleaner\n(universal_ingest.py · cleaner.py)"]
-    INGEST --> RULES["Deterministic Audit Rules\n(rules.py · normalizer.py · rule_registry.py)"]
-    ROUTERS --> RECON["Multi-Round Bank Reconciler\n(reconciler.py · VAT · Fee · N:1 & 1:N DFS)"]
-    RULES --> DB["SQLite WAL Storage\n(storage.py · Integer Cents · Soft Archive · Append-Only Logs)"]
-    RECON --> DB
-    DB --> EXPORT["Deliverables & Workpapers\n(workpaper.py · exporter.py · report_docx.py)"]
-    DB --> REPORT["Structured Report & Guardrail\n(audit_report_builder.py · privacy.py · fact_verifier.py)"]
-    EXPORT -- ".xlsx / .zip / .docx" --> WEB
-    REPORT -- "Offline / Masked LLM + Fact Verification" --> WEB
-```
+<p align="center">
+  <img src="docs/assets/architecture.png" alt="LedgerGuard System Architecture and Empirical Validation" width="100%" />
+</p>
+
+<p align="center">
+  <sub>Vector source: <a href="docs/assets/architecture.svg"><code>docs/assets/architecture.svg</code></a> · Reproducible script: <a href="scripts/generate_architecture_figure.py"><code>scripts/generate_architecture_figure.py</code></a> (styled with <code>nature-figure-design</code> v0.1.0-stem editorial system)</sub>
+</p>
 
 ---
 
