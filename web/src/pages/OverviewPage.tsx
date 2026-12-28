@@ -19,7 +19,12 @@ import type {
   SkippedProcedureItem,
   VoucherQueueItem,
 } from '../types';
-import { getRuleMeta, yuanToCents } from '../utils/audit';
+import {
+  extractAlertRowNumbers,
+  extractAlertVoucherIds,
+  getRuleMeta,
+  yuanToCents,
+} from '../utils/audit';
 
 const DONUT_COLORS = ['#0057FF', '#F59E0B', '#38BDF8', '#EF4444', '#6366F1'];
 
@@ -56,15 +61,34 @@ export function OverviewPage({
   const pendingCount = alerts.filter((a) => a.review_status === 'PENDING').length;
   const reviewedCount = alerts.length - pendingCount;
 
-  // 按日期构建双曲线面积图；超过 60 个日期点时自动按月聚合，避免锯齿过密
+  // 按日期构建双曲线面积图；支持一证多行分录精准归类，超过 60 个日期点自动按月聚合
   const trendData = useMemo(() => {
-    const flaggedSet = new Set(queue.map((q) => q.voucher_id));
+    const flaggedRowKeys = new Set<string>();
+    const flaggedWholeVids = new Set<string>();
+    for (const a of alerts) {
+      const aVids = extractAlertVoucherIds(a);
+      const aRows = extractAlertRowNumbers(a);
+      if (aVids.length === aRows.length && aRows.length > 0) {
+        for (let i = 0; i < aVids.length; i++) {
+          flaggedRowKeys.add(`${aVids[i]}#${aRows[i]}`);
+        }
+      } else if (aRows.length > 0) {
+        for (const v of aVids) {
+          for (const rn of aRows) flaggedRowKeys.add(`${v}#${rn}`);
+        }
+      } else {
+        for (const v of aVids) flaggedWholeVids.add(v);
+      }
+    }
     const dayMap = new Map<string, { date: string; normal: number; risk: number }>();
     for (const e of expenses) {
       const dt = e.expense_date || '未知';
       const cur = dayMap.get(dt) || { date: dt, normal: 0, risk: 0 };
       const yuan = (e.amount_cents ?? yuanToCents(e.amount)) / 100;
-      if (flaggedSet.has(e.voucher_id)) cur.risk += yuan;
+      const isRiskRow =
+        flaggedRowKeys.has(`${e.voucher_id}#${e.row_number}`) ||
+        flaggedWholeVids.has(e.voucher_id);
+      if (isRiskRow) cur.risk += yuan;
       else cur.normal += yuan;
       dayMap.set(dt, cur);
     }
@@ -92,7 +116,7 @@ export function OverviewPage({
         normal: Number(d.normal.toFixed(2)),
         risk: Number(d.risk.toFixed(2)),
       }));
-  }, [expenses, queue]);
+  }, [expenses, alerts]);
 
   // 粗环甜甜圈图 + 复核推进进度卡栈
   const ruleStats = useMemo(() => {

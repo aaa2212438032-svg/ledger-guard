@@ -30,6 +30,40 @@ CENT_FACTOR = Decimal("100")
 CENT_QUANT = Decimal("0.01")
 _MAX_SUBSET_CANDIDATES = 25
 _MAX_DFS_NODES = 50_000
+DEFAULT_VAT_RATES: tuple[Decimal, ...] = (
+    Decimal("0.01"),
+    Decimal("0.03"),
+    Decimal("0.06"),
+    Decimal("0.09"),
+    Decimal("0.13"),
+)
+_VAT_ROUNDING_TOLERANCE_CENTS = 1
+
+
+def _match_vat_rate(
+    book_cents: int,
+    bank_cents: int,
+    tax_rates: tuple[Decimal, ...] = DEFAULT_VAT_RATES,
+) -> tuple[Decimal, int, int] | None:
+    """校验银行实付是否为账面不含税金额叠加标准增值税率后的价税合计。
+
+    仅当 bank_cents > book_cents > 0 时触发，允许 ±1 分四舍五入尾差。
+    命中返回 (vat_rate, tax_cents, residual_cents)，未命中返回 None。
+    """
+    if book_cents <= 0 or bank_cents <= book_cents:
+        return None
+    book_yuan = _cents_to_yuan(book_cents)
+    best: tuple[int, Decimal, int] | None = None  # (residual, rate, tax_cents)
+    for rate in tax_rates:
+        expected_bank_cents = _to_cents(book_yuan * (Decimal("1") + rate))
+        residual = abs(bank_cents - expected_bank_cents)
+        if residual <= _VAT_ROUNDING_TOLERANCE_CENTS:
+            cand = (residual, rate, bank_cents - book_cents)
+            if best is None or cand[0] < best[0]:
+                best = cand
+    if best is None:
+        return None
+    return best[1], best[2], best[0]
 
 
 def _to_cents(amount: Decimal | int | str) -> int:
@@ -341,8 +375,10 @@ def reconcile_ledger_and_bank(
     enable_consolidated_matching: bool = False,
     max_bundle_size: int = 5,
     enable_fuzzy_counterparty: bool = False,
+    enable_tax_rate_matching: bool = False,
+    tax_rates: tuple[Decimal, ...] = DEFAULT_VAT_RATES,
 ) -> dict[str, Any]:
-    """执行 4 轮分层银企核销，并校验账面与银行双边财务勾稽恒等式（默认参数 100% 向后兼容 v2.2）。"""
+    """执行分层银企核销（含可选增值税价税合计识别与 N 对 1 合并核销），默认参数 100% 向后兼容。"""
     if date_tolerance_days < 0:
         raise ValueError("date_tolerance_days 不能小于 0")
     if fee_tolerance_cents < 0:
@@ -362,6 +398,7 @@ def reconcile_ledger_and_bank(
     items: list[dict[str, Any]] = []
     consolidated_group_count = 0
     fee_adjusted_count = 0
+    tax_adjusted_count = 0
 
     def _make_pair_item(
         status: str,
@@ -437,9 +474,21 @@ def reconcile_ledger_and_bank(
             fee_adjusted_count += 1
             note = f"凭证号匹配（含小额手续费尾差 {abs(_cents_to_yuan(diff_cents)):.2f} 元）"
         else:
-            status = "AMOUNT_MISMATCH"
-            direction = "多" if diff_cents > 0 else "少"
-            note = f"凭证号匹配但金额不符（账面比银行{direction} {abs(_cents_to_yuan(diff_cents)):.2f} 元）"
+            vat_hit = (
+                _match_vat_rate(e_cents, b_cents, tax_rates)
+                if enable_tax_rate_matching
+                else None
+            )
+            if vat_hit is not None:
+                vat_rate, tax_cents, _ = vat_hit
+                pct_int = int((vat_rate * Decimal("100")).quantize(Decimal("1")))
+                status = "MATCHED"
+                tax_adjusted_count += 1
+                note = f"凭证号匹配（含增值税 {pct_int}% 进项税额 {_cents_to_yuan(tax_cents):.2f} 元）"
+            else:
+                status = "AMOUNT_MISMATCH"
+                direction = "多" if diff_cents > 0 else "少"
+                note = f"凭证号匹配但金额不符（账面比银行{direction} {abs(_cents_to_yuan(diff_cents)):.2f} 元）"
 
         items.append(_make_pair_item(status, exp_idx, bank_idx, e_cents, b_cents, note))
 
@@ -527,6 +576,58 @@ def reconcile_ledger_and_bank(
             note = (
                 f"对手方+日期容差匹配，含小额手续费尾差 "
                 f"{_cents_to_yuan(abs_diff):.2f} 元（相差 {day_diff} 天）"
+            )
+            items.append(
+                _make_pair_item("MATCHED", exp_idx, bank_idx, e_cents, bank_cents_list[bank_idx], note)
+            )
+
+    # ------------------------------------------------------------------
+    # 第 3.5 轮：1 对 1 增值税价税合计匹配（不含税账面 vs 含税银行实付，仅当 enable_tax_rate_matching=True）
+    # ------------------------------------------------------------------
+    if enable_tax_rate_matching:
+        bank_by_party_vat: dict[str, list[int]] = defaultdict(list)
+        for bank_idx in range(len(bank_txs)):
+            if bank_idx not in matched_bank_indices:
+                bank_by_party_vat[bank_parties[bank_idx]].append(bank_idx)
+
+        rem_exps_vat = [i for i in range(len(expenses)) if i not in matched_exp_indices]
+        rem_exps_vat.sort(
+            key=lambda i: (str(expenses[i].get("expense_date") or ""), int(expenses[i].get("row_number", i)))
+        )
+
+        for exp_idx in rem_exps_vat:
+            cands = bank_by_party_vat.get(exp_parties[exp_idx])
+            if not cands:
+                continue
+            e_cents = exp_cents_list[exp_idx]
+            best_vat: tuple[int, int, int, Decimal, int] | None = None
+            # (residual, day_diff, bank_idx, vat_rate, tax_cents)
+
+            for bank_idx in cands:
+                if bank_idx in matched_bank_indices:
+                    continue
+                day_diff = abs((bank_dates[bank_idx] - exp_dates[exp_idx]).days)
+                if day_diff > date_tolerance_days:
+                    continue
+                vat_hit = _match_vat_rate(e_cents, bank_cents_list[bank_idx], tax_rates)
+                if vat_hit is None:
+                    continue
+                vat_rate, tax_cents, residual = vat_hit
+                cand_key = (residual, day_diff, bank_idx, vat_rate, tax_cents)
+                if best_vat is None or cand_key[:3] < best_vat[:3]:
+                    best_vat = cand_key
+
+            if best_vat is None:
+                continue
+
+            _, day_diff, bank_idx, vat_rate, tax_cents = best_vat
+            matched_exp_indices.add(exp_idx)
+            matched_bank_indices.add(bank_idx)
+            tax_adjusted_count += 1
+            pct_int = int((vat_rate * Decimal("100")).quantize(Decimal("1")))
+            note = (
+                f"往来单位+日期容差匹配，含增值税 {pct_int}% 进项税额 "
+                f"{_cents_to_yuan(tax_cents):.2f} 元（相差 {day_diff} 天）"
             )
             items.append(
                 _make_pair_item("MATCHED", exp_idx, bank_idx, e_cents, bank_cents_list[bank_idx], note)
@@ -737,6 +838,7 @@ def reconcile_ledger_and_bank(
         "is_balanced": is_balanced,
         "consolidated_group_count": consolidated_group_count,
         "fee_adjusted_count": fee_adjusted_count,
+        "tax_adjusted_count": tax_adjusted_count,
     }
 
     return {"summary": summary, "items": items}

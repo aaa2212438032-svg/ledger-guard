@@ -99,6 +99,82 @@ def extract_evidence_refs(alerts: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return refs
 
 
+def _index_expenses(
+    expenses: list[dict[str, Any]] | None,
+) -> tuple[dict[tuple[str, int], dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """同时按 (voucher_id, row_number) 与 voucher_id -> list 索引流水，兼容一证多行分录。"""
+    exp_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    exp_list_by_vid: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    if not expenses:
+        return exp_by_key, exp_list_by_vid
+    for e in expenses:
+        vid = str(e.get("voucher_id") or "").strip()
+        if not vid:
+            continue
+        exp_list_by_vid[vid].append(e)
+        row_num = e.get("row_number")
+        if row_num is not None:
+            try:
+                exp_by_key[(vid, int(row_num))] = e
+            except (TypeError, ValueError):
+                pass
+    return exp_by_key, exp_list_by_vid
+
+
+def _resolve_alert_expense_rows(
+    details: dict[str, Any],
+    exp_by_key: dict[tuple[str, int], dict[str, Any]],
+    exp_list_by_vid: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """根据告警 details 中的凭证号与行号，精准定位受影响的明细行（支持一证多行不覆盖）。"""
+    raw_vouchers = [str(v).strip() for v in _extract_list_field(details, "voucher_ids", "voucher_id") if v]
+    raw_rows: list[int] = []
+    for r in _extract_list_field(details, "row_numbers", "row_number"):
+        try:
+            raw_rows.append(int(r))
+        except (TypeError, ValueError):
+            pass
+
+    matched: list[dict[str, Any]] = []
+    seen_local: set[tuple[str, int]] = set()
+
+    def _add(exp: dict[str, Any]) -> None:
+        key = (str(exp.get("voucher_id") or "").strip(), int(exp.get("row_number", 0)))
+        if key not in seen_local:
+            seen_local.add(key)
+            matched.append(exp)
+
+    if raw_vouchers and raw_rows and len(raw_vouchers) == len(raw_rows):
+        for vid, rn in zip(raw_vouchers, raw_rows):
+            hit = exp_by_key.get((vid, rn))
+            if hit is not None:
+                _add(hit)
+            else:
+                for item in exp_list_by_vid.get(vid, ()):
+                    _add(item)
+        return matched
+
+    if raw_vouchers and raw_rows:
+        row_set = set(raw_rows)
+        for vid in dict.fromkeys(raw_vouchers):
+            exact_hits = [
+                item for item in exp_list_by_vid.get(vid, ())
+                if int(item.get("row_number", -1)) in row_set
+            ]
+            if exact_hits:
+                for item in exact_hits:
+                    _add(item)
+            else:
+                for item in exp_list_by_vid.get(vid, ()):
+                    _add(item)
+        return matched
+
+    for vid in dict.fromkeys(raw_vouchers):
+        for item in exp_list_by_vid.get(vid, ()):
+            _add(item)
+    return matched
+
+
 def _build_executive_summary(
     summary: list[dict[str, Any]],
     alerts: list[dict[str, Any]],
@@ -111,13 +187,9 @@ def _build_executive_summary(
         start=Decimal("0.00"),
     ).quantize(CENT_QUANT)
 
-    exp_by_vid: dict[str, dict[str, Any]] = {}
-    if expenses:
-        for e in expenses:
-            vid = str(e.get("voucher_id") or "").strip()
-            if vid:
-                exp_by_vid[vid] = e
+    exp_by_key, exp_list_by_vid = _index_expenses(expenses)
 
+    seen_row_keys: set[tuple[str, int]] = set()
     seen_vouchers: set[str] = set()
     dedup_risk = Decimal("0.00")
     dept_risk_amt: dict[str, Decimal] = defaultdict(lambda: Decimal("0.00"))
@@ -136,14 +208,19 @@ def _build_executive_summary(
         details = alert.get("details") or {}
         vouchers = list(dict.fromkeys(str(v) for v in _extract_list_field(details, "voucher_ids", "voucher_id") if v))
 
-        if vouchers and exp_by_vid:
-            for vid in vouchers:
-                if vid in seen_vouchers or vid not in exp_by_vid:
+        if vouchers and exp_list_by_vid:
+            matched_rows = _resolve_alert_expense_rows(details, exp_by_key, exp_list_by_vid)
+            for exp in matched_rows:
+                vid = str(exp.get("voucher_id") or "").strip()
+                rn = int(exp.get("row_number", 0))
+                rkey = (vid, rn)
+                if rkey in seen_row_keys:
                     continue
+                seen_row_keys.add(rkey)
                 seen_vouchers.add(vid)
-                amt = _to_decimal(exp_by_vid[vid].get("amount", "0.00"))
+                amt = _to_decimal(exp.get("amount", "0.00"))
                 dedup_risk += amt
-                dept = str(exp_by_vid[vid].get("department") or "未知部门")
+                dept = str(exp.get("department") or "未知部门")
                 dept_risk_amt[dept] += amt
         elif vouchers:
             new_vouchers = [v for v in vouchers if v not in seen_vouchers]

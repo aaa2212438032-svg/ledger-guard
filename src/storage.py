@@ -29,6 +29,13 @@ _ALERT_REVIEW_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("reviewed_at", "TEXT NOT NULL DEFAULT ''"),
 )
 
+_BATCH_ARCHIVE_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("is_archived", "INTEGER NOT NULL DEFAULT 0"),
+    ("archived_at", "TEXT NOT NULL DEFAULT ''"),
+    ("archived_by", "TEXT NOT NULL DEFAULT ''"),
+    ("archive_reason", "TEXT NOT NULL DEFAULT ''"),
+)
+
 
 def yuan_to_cents(amount: Decimal) -> int:
     """将精确的 Decimal 元转换为 INTEGER 分（例如 Decimal('19.99') -> 1999）。"""
@@ -53,12 +60,14 @@ def _utc_now_iso() -> str:
 
 
 def get_connection(db_path: str | Path) -> sqlite3.Connection:
-    """获取 SQLite 连接并显式开启外键约束。"""
+    """获取 SQLite 连接：显式开启外键约束、WAL 并发读写模式与 5 秒锁等待超时。"""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path))
+    conn = sqlite3.connect(str(path), timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
+    conn.execute("PRAGMA journal_mode = WAL;")
     return conn
 
 
@@ -75,7 +84,11 @@ def init_db(db_path: str | Path) -> None:
                     imported_at TEXT NOT NULL,
                     total_rows INTEGER NOT NULL,
                     clean_rows INTEGER NOT NULL,
-                    dirty_rows INTEGER NOT NULL
+                    dirty_rows INTEGER NOT NULL,
+                    is_archived INTEGER NOT NULL DEFAULT 0,
+                    archived_at TEXT NOT NULL DEFAULT '',
+                    archived_by TEXT NOT NULL DEFAULT '',
+                    archive_reason TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS expenses (
@@ -203,6 +216,18 @@ def init_db(db_path: str | Path) -> None:
                 );
                 CREATE INDEX IF NOT EXISTS idx_review_logs_alert
                     ON review_logs(alert_id, id);
+
+                CREATE TABLE IF NOT EXISTS batch_audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    batch_id INTEGER NOT NULL,
+                    source_file TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL,
+                    operator TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_batch_audit_logs_batch
+                    ON batch_audit_logs(batch_id, id);
                 """
             )
             # 幂等无损增量迁移：兼容 v0.2-v2.2 老库中尚未包含复核字段的 audit_alerts 表
@@ -214,6 +239,16 @@ def init_db(db_path: str | Path) -> None:
                 if col_name not in existing_cols:
                     conn.execute(
                         f"ALTER TABLE audit_alerts ADD COLUMN {col_name} {col_def}"
+                    )
+            # 幂等无损增量迁移：兼容老库中尚未包含软归档字段的 import_batches 表
+            batch_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(import_batches)").fetchall()
+            }
+            for col_name, col_def in _BATCH_ARCHIVE_MIGRATIONS:
+                if col_name not in batch_cols:
+                    conn.execute(
+                        f"ALTER TABLE import_batches ADD COLUMN {col_name} {col_def}"
                     )
     finally:
         conn.close()
@@ -244,6 +279,19 @@ def save_audit_run(
                 (str(source_file), now_iso, total_rows, clean_count, dirty_count),
             )
             batch_id = int(cursor.lastrowid)
+            conn.execute(
+                """
+                INSERT INTO batch_audit_logs (
+                    batch_id, source_file, action, operator, reason, created_at
+                ) VALUES (?, ?, 'IMPORT', '', ?, ?)
+                """,
+                (
+                    batch_id,
+                    str(source_file),
+                    f"导入有效样本 {clean_count} 笔，剔除 {dirty_count} 条",
+                    now_iso,
+                ),
+            )
 
             expense_params = [
                 (
@@ -713,6 +761,7 @@ def get_bank_reconciliation(db_path: str | Path, batch_id: int) -> dict[str, Any
         total_book_records = 0
         bank_stmt_ref_counts: dict[int, int] = {}
         fee_adjusted_count = 0
+        tax_adjusted_count = 0
 
         for row in rows:
             status = str(row["match_status"])
@@ -728,7 +777,10 @@ def get_bank_reconciliation(db_path: str | Path, batch_id: int) -> dict[str, Any
                 matched_amount_cents += book_c
                 matched_bank_amount_cents += bank_c
                 total_book_records += 1
-                if diff_c != 0:
+                note_str = str(row["match_note"] or "")
+                if "增值税" in note_str:
+                    tax_adjusted_count += 1
+                elif diff_c != 0:
                     fee_adjusted_count += 1
                 if row["bank_statement_id"] is not None:
                     bsid = int(row["bank_statement_id"])
@@ -802,6 +854,7 @@ def get_bank_reconciliation(db_path: str | Path, batch_id: int) -> dict[str, Any
             "is_balanced": bool(book_ok and bank_ok and diff_ok),
             "consolidated_group_count": consolidated_group_count,
             "fee_adjusted_count": fee_adjusted_count,
+            "tax_adjusted_count": tax_adjusted_count,
         }
 
         return {
@@ -816,13 +869,15 @@ def get_bank_reconciliation(db_path: str | Path, batch_id: int) -> dict[str, Any
 def list_batches(
     db_path: str | Path,
     limit: int = 50,
+    include_archived: bool = False,
 ) -> list[dict[str, Any]]:
-    """按 id 降序返回近期审计批次概况（含告警数与已复核数，供前端下拉选择器使用）。"""
+    """按 id 降序返回近期审计批次概况（默认仅返回在用批次，传 include_archived=True 可含已归档批次）。"""
     safe_limit = max(1, min(int(limit), 200))
     conn = get_connection(db_path)
     try:
+        where_clause = "" if include_archived else "WHERE COALESCE(b.is_archived, 0) = 0"
         rows = conn.execute(
-            """
+            f"""
             SELECT
                 b.id,
                 b.source_file,
@@ -830,10 +885,14 @@ def list_batches(
                 b.total_rows,
                 b.clean_rows,
                 b.dirty_rows,
+                COALESCE(b.is_archived, 0) AS is_archived,
+                COALESCE(b.archived_at, '') AS archived_at,
+                COALESCE(b.archive_reason, '') AS archive_reason,
                 COUNT(a.id) AS alert_count,
                 SUM(CASE WHEN a.review_status IN ('CONFIRMED', 'FALSE_POSITIVE') THEN 1 ELSE 0 END) AS reviewed_count
             FROM import_batches b
             LEFT JOIN audit_alerts a ON a.batch_id = b.id
+            {where_clause}
             GROUP BY b.id
             ORDER BY b.id DESC
             LIMIT ?;
@@ -850,6 +909,9 @@ def list_batches(
                 "dirty_rows": int(r["dirty_rows"]),
                 "alert_count": int(r["alert_count"] or 0),
                 "reviewed_count": int(r["reviewed_count"] or 0),
+                "is_archived": bool(r["is_archived"]),
+                "archived_at": str(r["archived_at"] or ""),
+                "archive_reason": str(r["archive_reason"] or ""),
             }
             for r in rows
         ]
@@ -1157,17 +1219,170 @@ def replace_batch_alerts(
         conn.close()
 
 
-def delete_batch(db_path: str | Path, batch_id: int) -> bool:
-    """按外键依赖顺序原子删除指定批次及其全部关联记录。"""
+def archive_batch(
+    db_path: str | Path,
+    batch_id: int,
+    operator: str = "",
+    reason: str = "",
+) -> dict[str, Any] | None:
+    """审计级软归档：标记批次为已归档并追加不可变留痕日志，原始底稿与流水 100% 保留可随时恢复。"""
+    clean_op = str(operator or "").strip()
+    clean_reason = str(reason or "").strip()
+    now_iso = _utc_now_iso()
     conn = get_connection(db_path)
     try:
         with conn:
-            exists = conn.execute(
-                "SELECT 1 FROM import_batches WHERE id = ? LIMIT 1",
+            row = conn.execute(
+                "SELECT id, source_file FROM import_batches WHERE id = ? LIMIT 1",
                 (batch_id,),
             ).fetchone()
-            if exists is None:
+            if row is None:
+                return None
+            conn.execute(
+                """
+                UPDATE import_batches
+                SET is_archived = 1,
+                    archived_at = ?,
+                    archived_by = ?,
+                    archive_reason = ?
+                WHERE id = ?
+                """,
+                (now_iso, clean_op, clean_reason, batch_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO batch_audit_logs (
+                    batch_id, source_file, action, operator, reason, created_at
+                ) VALUES (?, ?, 'ARCHIVE', ?, ?, ?)
+                """,
+                (batch_id, str(row["source_file"]), clean_op, clean_reason, now_iso),
+            )
+            return {
+                "batch_id": int(batch_id),
+                "is_archived": True,
+                "archived_at": now_iso,
+                "archived_by": clean_op,
+                "archive_reason": clean_reason,
+            }
+    finally:
+        conn.close()
+
+
+def restore_batch(
+    db_path: str | Path,
+    batch_id: int,
+    operator: str = "",
+    reason: str = "",
+) -> dict[str, Any] | None:
+    """从归档箱恢复历史审计批次并追加不可变留痕日志。"""
+    clean_op = str(operator or "").strip()
+    clean_reason = str(reason or "").strip()
+    now_iso = _utc_now_iso()
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            row = conn.execute(
+                "SELECT id, source_file FROM import_batches WHERE id = ? LIMIT 1",
+                (batch_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                """
+                UPDATE import_batches
+                SET is_archived = 0,
+                    archived_at = '',
+                    archived_by = '',
+                    archive_reason = ''
+                WHERE id = ?
+                """,
+                (batch_id,),
+            )
+            conn.execute(
+                """
+                INSERT INTO batch_audit_logs (
+                    batch_id, source_file, action, operator, reason, created_at
+                ) VALUES (?, ?, 'RESTORE', ?, ?, ?)
+                """,
+                (batch_id, str(row["source_file"]), clean_op, clean_reason, now_iso),
+            )
+            return {
+                "batch_id": int(batch_id),
+                "is_archived": False,
+                "archived_at": "",
+                "archived_by": "",
+                "archive_reason": "",
+            }
+    finally:
+        conn.close()
+
+
+def list_batch_audit_logs(
+    db_path: str | Path,
+    batch_id: int | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """查询只追加的批次生命周期留痕日志（IMPORT / ARCHIVE / RESTORE / DELETE）。"""
+    safe_limit = max(1, min(int(limit), 500))
+    conn = get_connection(db_path)
+    try:
+        if batch_id is not None:
+            rows = conn.execute(
+                """
+                SELECT id, batch_id, source_file, action, operator, reason, created_at
+                FROM batch_audit_logs
+                WHERE batch_id = ?
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (int(batch_id), safe_limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, batch_id, source_file, action, operator, reason, created_at
+                FROM batch_audit_logs
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "batch_id": int(r["batch_id"]),
+                "source_file": str(r["source_file"] or ""),
+                "action": str(r["action"]),
+                "operator": str(r["operator"] or ""),
+                "reason": str(r["reason"] or ""),
+                "created_at": str(r["created_at"]),
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def delete_batch(db_path: str | Path, batch_id: int) -> bool:
+    """按外键依赖顺序原子删除指定批次及其全部关联记录，并在只追加日志中保留删除痕迹。"""
+    now_iso = _utc_now_iso()
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            row = conn.execute(
+                "SELECT id, source_file FROM import_batches WHERE id = ? LIMIT 1",
+                (batch_id,),
+            ).fetchone()
+            if row is None:
                 return False
+            conn.execute(
+                """
+                INSERT INTO batch_audit_logs (
+                    batch_id, source_file, action, operator, reason, created_at
+                ) VALUES (?, ?, 'DELETE', '', '物理删除批次', ?)
+                """,
+                (batch_id, str(row["source_file"]), now_iso),
+            )
             conn.execute("DELETE FROM reconciliation_results WHERE batch_id = ?", (batch_id,))
             conn.execute("DELETE FROM bank_statements WHERE batch_id = ?", (batch_id,))
             conn.execute("DELETE FROM audit_alerts WHERE batch_id = ?", (batch_id,))

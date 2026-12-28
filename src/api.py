@@ -58,6 +58,10 @@ from src.schemas import (
     AlertReviewRequest,
     AlertReviewResponse,
     BatchAlertsResponse,
+    BatchArchiveRequest,
+    BatchArchiveResponse,
+    BatchAuditLogItem,
+    BatchAuditLogsResponse,
     BatchExpensesResponse,
     BatchListItem,
     BatchListResponse,
@@ -103,6 +107,7 @@ from src.schemas import (
 from src.storage import (
     add_custom_keyword,
     add_vendor_whitelist,
+    archive_batch,
     batch_exists,
     delete_batch,
     delete_category_threshold,
@@ -123,12 +128,14 @@ from src.storage import (
     get_vendor_history_batch,
     get_whitelisted_normalized_set,
     init_db,
+    list_batch_audit_logs,
     list_batches,
     list_category_thresholds,
     list_custom_keywords,
     list_import_templates,
     list_vendor_whitelist,
     replace_batch_alerts,
+    restore_batch,
     save_audit_run,
     save_bank_reconciliation,
     save_batch_metadata,
@@ -870,6 +877,7 @@ def _format_reconciliation_response(
             dirty_bank_rows=dirty_bank_rows,
             consolidated_group_count=int(summary.get("consolidated_group_count", 0)),
             fee_adjusted_count=int(summary.get("fee_adjusted_count", 0)),
+            tax_adjusted_count=int(summary.get("tax_adjusted_count", 0)),
         ),
         items=[
             ReconciliationItem(
@@ -906,6 +914,7 @@ async def reconcile_batch_with_bank(
     fee_tolerance_yuan: Decimal = Decimal("0"),
     max_bundle_size: int = 5,
     enable_fuzzy_counterparty: bool = False,
+    enable_tax_rate_matching: bool = False,
     db_path: Path = Depends(get_db_path),
 ) -> ReconciliationResponse:
     """上传银行对账单 CSV，与指定批次账面流水执行银企对账并落库（默认参数 100% 兼容 v2.2）。"""
@@ -999,6 +1008,7 @@ async def reconcile_batch_with_bank(
         enable_consolidated_matching=enable_consolidated_matching,
         max_bundle_size=max_bundle_size,
         enable_fuzzy_counterparty=enable_fuzzy_counterparty,
+        enable_tax_rate_matching=enable_tax_rate_matching,
     )
     save_bank_reconciliation(
         db_path=db_path,
@@ -1122,12 +1132,81 @@ def download_batch_workpaper(
 )
 def read_batches(
     limit: int = 50,
+    include_archived: bool = False,
     db_path: Path = Depends(get_db_path),
 ) -> BatchListResponse:
-    """按 id 降序返回近期历史审计批次列表（含告警数与已复核数）。"""
+    """按 id 降序返回近期历史审计批次列表（默认仅在用批次，支持 include_archived=true 查看已归档批次）。"""
     init_db(db_path)
-    rows = list_batches(db_path, limit=limit)
+    rows = list_batches(db_path, limit=limit, include_archived=include_archived)
     return BatchListResponse(batches=[BatchListItem(**r) for r in rows])
+
+
+@app.post(
+    "/api/v1/batches/{batch_id}/archive",
+    response_model=BatchArchiveResponse,
+    tags=["审计排查"],
+)
+def archive_existing_batch(
+    batch_id: int,
+    payload: BatchArchiveRequest | None = Body(default=None),
+    db_path: Path = Depends(get_db_path),
+) -> BatchArchiveResponse:
+    """软归档指定审计批次（移出日常列表，完整保留数据并写入只追加留痕）。"""
+    init_db(db_path)
+    req = payload or BatchArchiveRequest()
+    res = archive_batch(db_path, batch_id, operator=req.operator, reason=req.reason)
+    if res is None:
+        raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
+    return BatchArchiveResponse(**res)
+
+
+@app.post(
+    "/api/v1/batches/{batch_id}/restore",
+    response_model=BatchArchiveResponse,
+    tags=["审计排查"],
+)
+def restore_archived_batch(
+    batch_id: int,
+    payload: BatchArchiveRequest | None = Body(default=None),
+    db_path: Path = Depends(get_db_path),
+) -> BatchArchiveResponse:
+    """从归档箱恢复指定历史审计批次并写入只追加留痕。"""
+    init_db(db_path)
+    req = payload or BatchArchiveRequest()
+    res = restore_batch(db_path, batch_id, operator=req.operator, reason=req.reason)
+    if res is None:
+        raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
+    return BatchArchiveResponse(**res)
+
+
+@app.get(
+    "/api/v1/batches/{batch_id}/audit-logs",
+    response_model=BatchAuditLogsResponse,
+    tags=["批次查询"],
+)
+def read_single_batch_audit_logs(
+    batch_id: int,
+    db_path: Path = Depends(get_db_path),
+) -> BatchAuditLogsResponse:
+    """查询指定批次的生命周期留痕轨迹。"""
+    init_db(db_path)
+    logs = list_batch_audit_logs(db_path, batch_id=batch_id, limit=200)
+    return BatchAuditLogsResponse(logs=[BatchAuditLogItem(**it) for it in logs])
+
+
+@app.get(
+    "/api/v1/audit-logs/batches",
+    response_model=BatchAuditLogsResponse,
+    tags=["批次查询"],
+)
+def read_all_batch_audit_logs(
+    limit: int = 100,
+    db_path: Path = Depends(get_db_path),
+) -> BatchAuditLogsResponse:
+    """查询全站批次生命周期不可变留痕日志。"""
+    init_db(db_path)
+    logs = list_batch_audit_logs(db_path, batch_id=None, limit=limit)
+    return BatchAuditLogsResponse(logs=[BatchAuditLogItem(**it) for it in logs])
 
 
 @app.post(
