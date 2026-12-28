@@ -13,6 +13,7 @@ export const RULE_META: Record<string, { label: string; severity: 'HIGH' | 'MEDI
   keyword_red_flags: { label: '摘要异常关键词', severity: 'HIGH' },
   split_approvals: { label: '同日拆分规避审批', severity: 'MEDIUM' },
   split_approvals_window: { label: '跨日拆分规避审批', severity: 'MEDIUM' },
+  near_threshold: { label: '卡线规避审批', severity: 'MEDIUM' },
   timing_anomalies: { label: '非工作日及截止期异常', severity: 'MEDIUM' },
 };
 
@@ -21,6 +22,7 @@ const RULE_WEIGHTS: Record<string, number> = {
   keyword_red_flags: 40,
   split_approvals: 35,
   split_approvals_window: 35,
+  near_threshold: 30,
   amount_outliers: 30,
   timing_anomalies: 20,
 };

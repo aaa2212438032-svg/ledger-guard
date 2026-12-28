@@ -5,13 +5,21 @@ import type {
   BatchListItem,
   BatchMetadataResponse,
   BatchReportResponse,
+  CategoryThresholdItem,
+  CustomKeywordItem,
   DepartmentSummaryItem,
   ExpenseRecordItem,
   IngestInspectResponse,
+  InquiryDepartmentItem,
   ReauditBatchResponse,
   ReconciliationResponse,
+  ReportCapabilitiesResponse,
+  ReportMode,
+  ReviewLogItem,
   ReviewStatus,
   UploadAuditResponse,
+  VendorHistorySummary,
+  VendorWhitelistItem,
 } from './types';
 
 const _defaultBase =
@@ -256,11 +264,134 @@ export async function uploadBankReconciliation(
 }
 
 export async function generateBatchReport(
-  batchId: number
+  batchId: number,
+  reportMode: ReportMode = 'auto'
 ): Promise<BatchReportResponse> {
-  return requestJson<BatchReportResponse>(`/api/v1/batches/${batchId}/report`, {
+  const q = new URLSearchParams({ report_mode: reportMode });
+  return requestJson<BatchReportResponse>(
+    `/api/v1/batches/${batchId}/report?${q.toString()}`,
+    { method: 'POST' }
+  );
+}
+
+export async function getReportCapabilities(): Promise<ReportCapabilitiesResponse> {
+  return requestJson<ReportCapabilitiesResponse>('/api/v1/reports/capabilities');
+}
+
+export async function listCategoryThresholds(): Promise<CategoryThresholdItem[]> {
+  const res = await requestJson<{ items: CategoryThresholdItem[] }>(
+    '/api/v1/rules/category-thresholds'
+  );
+  return res.items;
+}
+
+export async function upsertCategoryThreshold(
+  category: string,
+  threshold: string
+): Promise<CategoryThresholdItem> {
+  return requestJson<CategoryThresholdItem>('/api/v1/rules/category-thresholds', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ category, threshold }),
+  });
+}
+
+export async function deleteCategoryThreshold(category: string): Promise<void> {
+  const q = new URLSearchParams({ category });
+  await requestJson(`/api/v1/rules/category-thresholds?${q.toString()}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function listVendorWhitelist(): Promise<VendorWhitelistItem[]> {
+  const res = await requestJson<{ items: VendorWhitelistItem[] }>('/api/v1/rules/whitelist');
+  return res.items;
+}
+
+export async function addVendorWhitelist(
+  vendorName: string,
+  reason = '',
+  addedBy = ''
+): Promise<VendorWhitelistItem> {
+  return requestJson<VendorWhitelistItem>('/api/v1/rules/whitelist', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      vendor_name: vendorName,
+      reason,
+      added_by: addedBy,
+    }),
+  });
+}
+
+export async function deleteVendorWhitelist(id: number): Promise<void> {
+  await requestJson(`/api/v1/rules/whitelist/${id}`, { method: 'DELETE' });
+}
+
+export async function listCustomKeywords(): Promise<CustomKeywordItem[]> {
+  const res = await requestJson<{ items: CustomKeywordItem[] }>('/api/v1/rules/keywords');
+  return res.items;
+}
+
+export async function addCustomKeyword(
+  keyword: string,
+  riskLevel: '中风险' | '高风险',
+  note = ''
+): Promise<CustomKeywordItem> {
+  return requestJson<CustomKeywordItem>('/api/v1/rules/keywords', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keyword, risk_level: riskLevel, note }),
+  });
+}
+
+export async function deleteCustomKeyword(id: number): Promise<void> {
+  await requestJson(`/api/v1/rules/keywords/${id}`, { method: 'DELETE' });
+}
+
+export async function rerunBatchRules(batchId: number): Promise<ReauditBatchResponse> {
+  return requestJson<ReauditBatchResponse>(`/api/v1/batches/${batchId}/rerun-rules`, {
     method: 'POST',
   });
+}
+
+export async function getInquiryDepartments(
+  batchId: number,
+  includeExcluded = false
+): Promise<InquiryDepartmentItem[]> {
+  const q = new URLSearchParams({ include_excluded: String(includeExcluded) });
+  const res = await requestJson<{ departments: InquiryDepartmentItem[] }>(
+    `/api/v1/batches/${batchId}/inquiries/departments?${q.toString()}`
+  );
+  return res.departments;
+}
+
+export async function downloadInquiriesBlob(
+  batchId: number,
+  department?: string,
+  includeExcluded = false
+): Promise<Blob> {
+  const q = new URLSearchParams({ include_excluded: String(includeExcluded) });
+  if (department && department !== 'ALL') q.set('department', department);
+  const res = await fetch(
+    `${API_BASE_URL}/api/v1/batches/${batchId}/inquiries/export?${q.toString()}`
+  );
+  if (!res.ok) throw new ApiError(`导出问询单失败（HTTP ${res.status}）`, res.status);
+  return await res.blob();
+}
+
+export async function getAlertReviewLogs(alertId: number): Promise<ReviewLogItem[]> {
+  const res = await requestJson<{ logs: ReviewLogItem[] }>(`/api/v1/alerts/${alertId}/logs`);
+  return res.logs;
+}
+
+export async function getVendorHistory(
+  vendorName: string,
+  excludeBatchId?: number
+): Promise<VendorHistorySummary> {
+  const q = new URLSearchParams({ vendor_name: vendorName });
+  if (excludeBatchId !== undefined) q.set('exclude_batch_id', String(excludeBatchId));
+  return requestJson<VendorHistorySummary>(`/api/v1/vendors/history?${q.toString()}`);
 }
 
 export async function downloadWorkpaperBlob(batchId: number): Promise<Blob> {

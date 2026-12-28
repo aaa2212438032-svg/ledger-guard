@@ -17,12 +17,15 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from src.rule_registry import sanitize_excel_text
+
 _RULE_META: dict[str, tuple[str, str]] = {
     "duplicate_claims": ("重复报销", "高风险"),
     "amount_outliers": ("大额异常波动", "高风险"),
     "keyword_red_flags": ("摘要异常关键词", "高风险"),
     "split_approvals": ("同日拆分规避审批", "中风险"),
     "split_approvals_window": ("跨日拆单", "中风险"),
+    "near_threshold": ("卡线规避审批", "中风险"),
     "timing_anomalies": ("非工作日及截止期异常", "中风险"),
 }
 
@@ -299,12 +302,12 @@ def build_audit_workpaper_bytes(
                     int(alert.get("id", 0)),
                     rule_cn,
                     sev_cn,
-                    v_str,
+                    sanitize_excel_text(v_str),
                     r_str,
-                    str(alert.get("summary", "")),
+                    sanitize_excel_text(str(alert.get("summary", ""))),
                     status_cn,
-                    str(alert.get("reviewer", "")),
-                    str(alert.get("review_comment", "")),
+                    sanitize_excel_text(str(alert.get("reviewer", ""))),
+                    sanitize_excel_text(str(alert.get("review_comment", ""))),
                     str(alert.get("reviewed_at", "")),
                 ]
             )
@@ -360,14 +363,14 @@ def build_audit_workpaper_bytes(
                 ws_recon.append(
                     [
                         st_cn,
-                        item.get("voucher_id") or "—",
-                        item.get("bank_tx_id") or "—",
+                        sanitize_excel_text(item.get("voucher_id") or "—"),
+                        sanitize_excel_text(item.get("bank_tx_id") or "—"),
                         dt_str,
-                        party,
+                        sanitize_excel_text(party),
                         float(_to_decimal(item.get("book_amount", "0.00"))),
                         float(_to_decimal(item.get("bank_amount", "0.00"))),
                         float(_to_decimal(item.get("diff_amount", "0.00"))),
-                        str(item.get("match_note", "")),
+                        sanitize_excel_text(str(item.get("match_note", ""))),
                     ]
                 )
 

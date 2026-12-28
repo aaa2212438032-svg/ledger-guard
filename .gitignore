@@ -15,7 +15,10 @@ __pycache__/
 data/*.csv
 data/*.xlsx
 data/*.xls
+data/*.tsv
 data/*.parquet
+data/stress_*
+data/chaos_*
 data/raw/
 # 保留本项目的模拟测试样本，方便复现
 !data/sample_expenses.csv

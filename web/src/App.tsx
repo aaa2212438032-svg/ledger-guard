@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Database,
   FileSpreadsheet,
@@ -6,6 +6,7 @@ import {
   Landmark,
   LayoutDashboard,
   RefreshCw,
+  Settings,
   ShieldAlert,
   SlidersHorizontal,
   Table2,
@@ -21,13 +22,16 @@ import {
   getBatchExpenses,
   getBatchMetadata,
   getBatchReconciliation,
+  getReportCapabilities,
   getSavedBatchReport,
   listBatches,
   triggerBlobDownload,
   uploadAuditFile,
 } from './api';
 import { ImportModal } from './components/ImportModal';
+import { InquiryExportModal } from './components/InquiryExportModal';
 import { ReauditModal } from './components/ReauditModal';
+import { RulesPolicyModal } from './components/RulesPolicyModal';
 import {
   OverviewSkeleton,
   ReportSkeleton,
@@ -52,6 +56,8 @@ import type {
   NavKey,
   ReauditBatchResponse,
   ReconciliationResponse,
+  ReportCapabilitiesResponse,
+  ReportMode,
   ReversalPairItem,
   SkippedProcedureItem,
   UnmatchedReversalItem,
@@ -75,11 +81,14 @@ export default function App() {
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [dirtyRecords, setDirtyRecords] = useState<DirtyRecordItem[]>([]);
   const [dirtyCount, setDirtyCount] = useState<number>(0);
+  const [whitelistExemptCount, setWhitelistExemptCount] = useState<number>(0);
   const [reversalPairs, setReversalPairs] = useState<ReversalPairItem[]>([]);
   const [unmatchedReversals, setUnmatchedReversals] = useState<UnmatchedReversalItem[]>([]);
   const [skippedProcedures, setSkippedProcedures] = useState<SkippedProcedureItem[]>([]);
   const [reconciliation, setReconciliation] = useState<ReconciliationResponse | null>(null);
   const [report, setReport] = useState<BatchReportResponse | null>(null);
+  const [capabilities, setCapabilities] = useState<ReportCapabilitiesResponse | null>(null);
+  const [reportMode, setReportMode] = useState<ReportMode>('auto');
   const [selectedVoucherId, setSelectedVoucherId] = useState<string | null>(null);
   const [ruleFilter, setRuleFilter] = useState<string>('ALL');
 
@@ -89,8 +98,11 @@ export default function App() {
   const [loadingSample, setLoadingSample] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [reauditOpen, setReauditOpen] = useState(false);
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [inquiryOpen, setInquiryOpen] = useState(false);
   const [auditParams, setAuditParams] = useState<AuditParams>({ ...DEFAULT_AUDIT_PARAMS });
   const [toast, setToast] = useState('');
+  const loadSeqRef = useRef(0);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -101,6 +113,7 @@ export default function App() {
 
   const loadBatchDetail = useCallback(
     async (id: number, batchesList?: BatchListItem[]) => {
+      const seq = ++loadSeqRef.current;
       setLoadingBatch(true);
       setSelectedVoucherId(null);
       try {
@@ -111,11 +124,13 @@ export default function App() {
           getBatchMetadata(id),
           getSavedBatchReport(id),
         ]);
+        if (seq !== loadSeqRef.current) return;
         setBatchId(id);
         setAlerts(alRes);
         setExpenses(expRes);
         setReconciliation(recRes);
         setDirtyRecords(metaRes.dirty_records || []);
+        setWhitelistExemptCount(metaRes.whitelist_exempt_count ?? 0);
         setReversalPairs(metaRes.reversal_pairs || []);
         setUnmatchedReversals(metaRes.unmatched_reversals || []);
         setSkippedProcedures(metaRes.skipped_procedures || []);
@@ -154,9 +169,12 @@ export default function App() {
           setDirtyCount(batchMeta.dirty_rows);
         }
       } catch (err) {
+        if (seq !== loadSeqRef.current) return;
         showToast(err instanceof Error ? err.message : '加载批次失败');
       } finally {
-        setLoadingBatch(false);
+        if (seq === loadSeqRef.current) {
+          setLoadingBatch(false);
+        }
       }
     },
     [batches, showToast]
@@ -180,8 +198,18 @@ export default function App() {
 
   useEffect(() => {
     refreshBatchesAndLoad();
+    getReportCapabilities()
+      .then((caps) => {
+        setCapabilities(caps);
+        setReportMode(caps.default_mode);
+      })
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, [nav]);
 
   const handleImported = async (res: UploadAuditResponse) => {
     setDirtyRecords(res.dirty_records || []);
@@ -228,7 +256,7 @@ export default function App() {
     setGeneratingReport(true);
     setNav('report');
     try {
-      const res = await generateBatchReport(batchId);
+      const res = await generateBatchReport(batchId, reportMode);
       setReport(res);
     } catch (err) {
       showToast(err instanceof Error ? err.message : '出具报告失败');
@@ -295,11 +323,22 @@ export default function App() {
   const handleReauditCompleted = async (res: ReauditBatchResponse, nextParams: AuditParams) => {
     setAlerts(res.alerts);
     setAuditParams(nextParams);
+    setWhitelistExemptCount(res.whitelist_exempt_count ?? 0);
     setReport(null);
     setRuleFilter('ALL');
     const list = await listBatches(50);
     setBatches(list);
     showToast(`已按新参数重跑批次 #${res.batch_id}，当前共 ${res.alert_count} 项疑点`);
+  };
+
+  const handleRulesRerunCompleted = async (res: ReauditBatchResponse) => {
+    setAlerts(res.alerts);
+    setWhitelistExemptCount(res.whitelist_exempt_count ?? 0);
+    setReport(null);
+    setRuleFilter('ALL');
+    const list = await listBatches(50);
+    setBatches(list);
+    showToast(`已按最新规则重算批次 #${res.batch_id}，当前共 ${res.alert_count} 项疑点`);
   };
 
   const activeNavMeta = NAV_ITEMS.find((n) => n.key === nav)!;
@@ -373,16 +412,17 @@ export default function App() {
                     if (id) loadBatchDetail(id, batches);
                   }}
                   aria-label="切换历史审计批次"
-                  className="h-9 max-w-[380px] px-3 text-xs rounded-xl bg-white text-[#0F172A] border border-[#E2E8F0] outline-none focus:border-[#0057FF] shadow-sm truncate"
+                  className="h-9 max-w-[380px] pl-3 pr-7 text-xs rounded-xl bg-white text-[#0F172A] border border-[#E2E8F0] outline-none focus:border-[#0057FF] shadow-sm truncate"
                 >
                   {batches.map((b) => {
                     const reviewedCount =
                       b.id === batchId
                         ? alerts.filter((a) => a.review_status !== 'PENDING').length
                         : b.reviewed_count ?? 0;
+                    const shortTime = formatShortTimestamp(b.imported_at).slice(5);
                     return (
                       <option key={b.id} value={b.id}>
-                        #{b.id} · {b.source_file} · {formatShortTimestamp(b.imported_at)} · {reviewedCount}/{b.alert_count}
+                        #{b.id} · {b.source_file} · {shortTime} · {reviewedCount}/{b.alert_count}
                       </option>
                     );
                   })}
@@ -405,6 +445,14 @@ export default function App() {
                       className="h-9 w-9 rounded-xl bg-white border border-[#E2E8F0] text-[#475569] hover:text-[#0057FF] hover:border-[#0057FF] inline-flex items-center justify-center shadow-sm transition-colors shrink-0"
                     >
                       <SlidersHorizontal className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRulesOpen(true)}
+                      title="分科目审批线、长期白名单与敏感词配置"
+                      className="h-9 w-9 rounded-xl bg-white border border-[#E2E8F0] text-[#475569] hover:text-[#0057FF] hover:border-[#0057FF] inline-flex items-center justify-center shadow-sm transition-colors shrink-0"
+                    >
+                      <Settings className="w-3.5 h-3.5" />
                     </button>
                     <button
                       type="button"
@@ -492,12 +540,14 @@ export default function App() {
               queue={queue}
               dirtyCount={dirtyCount}
               reversalPairCount={reversalPairs.length}
+              whitelistExemptCount={whitelistExemptCount}
               skippedProcedures={skippedProcedures}
               onSelectVoucher={jumpToVoucher}
               onJumpToRule={jumpToRule}
             />
           ) : nav === 'review' ? (
             <ReviewPage
+              batchId={batchId!}
               queue={queue}
               expenses={expenses}
               dirtyRecords={dirtyRecords}
@@ -508,6 +558,8 @@ export default function App() {
               onRuleFilterChange={setRuleFilter}
               onSelectVoucher={setSelectedVoucherId}
               onAlertsUpdated={handleAlertsUpdated}
+              onOpenRules={() => setRulesOpen(true)}
+              onOpenInquiryExport={() => setInquiryOpen(true)}
               onToast={showToast}
             />
           ) : nav === 'ledger' ? (
@@ -533,6 +585,9 @@ export default function App() {
               report={report}
               alertsAll={alerts}
               generating={generatingReport}
+              reportMode={reportMode}
+              capabilities={capabilities}
+              onReportModeChange={setReportMode}
               onGenerate={handleGenerateReport}
               onSelectVoucher={jumpToVoucher}
               onToast={showToast}
@@ -553,6 +608,21 @@ export default function App() {
         initialParams={auditParams}
         onClose={() => setReauditOpen(false)}
         onCompleted={handleReauditCompleted}
+      />
+
+      <RulesPolicyModal
+        open={rulesOpen}
+        batchId={batchId}
+        onClose={() => setRulesOpen(false)}
+        onRerunCompleted={handleRulesRerunCompleted}
+        onToast={showToast}
+      />
+
+      <InquiryExportModal
+        open={inquiryOpen}
+        batchId={batchId}
+        onClose={() => setInquiryOpen(false)}
+        onToast={showToast}
       />
 
       {toast && (

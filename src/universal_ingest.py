@@ -438,13 +438,15 @@ def detect_header_row(rows: list[list[str]], file_kind: str = "expense") -> int:
     for idx in range(limit):
         row = rows[idx]
         non_empty = [c.strip() for c in row if c.strip()]
-        if len(non_empty) < 2:
+        unique_non_empty = list(dict.fromkeys(c.lower() for c in non_empty))
+        # 横向合并抬头行展开后所有单元格文字完全相同（唯一值仅 1 个），绝不可能是表头行
+        if len(unique_non_empty) < 2:
             continue
 
-        text_ratio = sum(1 for c in non_empty if normalize_amount_str(c) is None and normalize_date_str(c) is None) / len(non_empty)
+        text_ratio = sum(1 for c in unique_non_empty if normalize_amount_str(c) is None and normalize_date_str(c) is None) / len(unique_non_empty)
         kw_hits = sum(
-            1 for c in non_empty
-            if c.lower() in all_kw or any(k in c.lower() for k in ("日期", "金额", "部门", "凭证", "科目", "单位", "流水", "摘要"))
+            1 for c in unique_non_empty
+            if c in all_kw or any(k in c for k in ("日期", "金额", "部门", "凭证", "科目", "单位", "流水", "摘要", "借方", "贷方", "收款", "成本中心"))
         )
 
         # 看紧随其后的最多 3 行数据特征
@@ -460,7 +462,7 @@ def detect_header_row(rows: list[list[str]], file_kind: str = "expense") -> int:
             if has_dt:
                 data_bonus += 1.5
 
-        score = len(non_empty) * 1.2 + text_ratio * 3.0 + kw_hits * 4.5 + data_bonus
+        score = len(unique_non_empty) * 1.2 + text_ratio * 3.0 + kw_hits * 4.5 + data_bonus
         if score > best_score:
             best_score = score
             best_idx = idx

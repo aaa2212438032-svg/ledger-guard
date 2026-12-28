@@ -22,6 +22,7 @@ from src.audit_report_builder import (
 )
 from src.fact_verifier import build_fact_whitelist, verify_report_facts, verify_structured_findings
 from src.llm_client import LLMClient
+from src.privacy import AuditSanitizer
 
 CENT_QUANT = Decimal("0.01")
 
@@ -289,17 +290,27 @@ def _try_parse_json_slots(raw_text: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) and ("findings" in parsed or "management_summary" in parsed) else None
 
 
+def _format_user_prompt_from_payload(payload: dict[str, Any]) -> str:
+    json_text = json.dumps(payload, default=str, ensure_ascii=False, indent=2)
+    return (
+        "请严格依据以下确定性审计 JSON 数据，按《中国内部审计具体准则第 2201 号》固定四段结构（标题统一使用 `####`）撰写正式中文内部审计报告正文：\n\n"
+        f"```json\n{json_text}\n```"
+    )
+
+
 def generate_batch_report(
     batch_info: dict[str, Any],
     summary: list[dict[str, Any]],
     alerts: list[dict[str, Any]],
-    llm_client: LLMClient,
+    llm_client: LLMClient | None = None,
     enable_fact_check: bool = True,
     max_correction_retries: int = 1,
     expenses: list[dict[str, Any]] | None = None,
     reconciliation: dict[str, Any] | None = None,
+    report_mode: str = "cloud_masked",
+    strip_raw_notes: bool = True,
 ) -> dict[str, Any]:
-    """编排函数：确定性搭建四大报告骨架 -> 调用 LLM（支持 JSON 槽位填空与 Markdown 兼容）-> 后置事实核查与自动纠偏。"""
+    """编排函数：支持纯离线标准模板 / 三层脱敏云端辅助 / 本地私有模型，并执行确定性事实核查与还原。"""
     evidence_refs = extract_evidence_refs(alerts)
     structured_report = build_structured_audit_report(
         batch_info=batch_info,
@@ -325,21 +336,61 @@ def generate_batch_report(
         }
         for f in structured_report.get("findings") or []
     ]
-    system_prompt, user_prompt = build_report_prompts(
-        batch_info,
-        summary,
-        alerts,
-        expenses=expenses,
-        reconciliation=reconciliation,
+
+    effective_mode = report_mode if report_mode in ("offline", "cloud_masked", "local_llm") else "cloud_masked"
+
+    # 模式 1：纯离线标准模板（零网络请求、零 Key 依赖）
+    if effective_mode == "offline" or llm_client is None:
+        report_markdown = render_standard_audit_markdown(structured_report)
+        whitelist = build_fact_whitelist(audit_payload)
+        check = verify_structured_findings(structured_report, whitelist)
+        verification = {
+            "status": "PASSED" if check["passed"] else "FLAGGED",
+            "attempts": 1,
+            "checked_vouchers_count": check["checked_vouchers_count"],
+            "checked_rows_count": check["checked_rows_count"],
+            "checked_amounts_count": check["checked_amounts_count"],
+            "issues": list(check["issues"]),
+            "initial_issues": [],
+        }
+        generated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        return {
+            "batch_id": int(batch_info["id"]),
+            "source_file": str(batch_info["source_file"]),
+            "model": "offline-standard-template",
+            "alert_count": len(alerts),
+            "report_markdown": report_markdown,
+            "evidence_refs": evidence_refs,
+            "generated_at": generated_at,
+            "verification": verification,
+            "structured_report": structured_report,
+            "report_mode_used": "offline",
+            "sanitized_entities_count": 0,
+        }
+
+    # 模式 2 / 3：三层脱敏后外发（替换实体代号 + 剔除原始自由文本摘要）
+    sanitizer = AuditSanitizer(strip_raw_notes=strip_raw_notes)
+    outbound_payload = sanitizer.sanitize_payload(
+        _build_audit_payload(
+            batch_info,
+            summary,
+            alerts,
+            expenses=expenses,
+            reconciliation=reconciliation,
+        )
     )
+    system_prompt = SYSTEM_PROMPT
+    user_prompt = _format_user_prompt_from_payload(outbound_payload)
 
     raw_output = llm_client.generate_report(system_prompt, user_prompt)
-    json_slots = _try_parse_json_slots(raw_output)
+    restored_output = sanitizer.restore_text(raw_output)
+    json_slots = _try_parse_json_slots(restored_output)
     if json_slots is not None:
-        structured_report = merge_llm_narrative_slots(structured_report, json_slots)
+        restored_slots = sanitizer.restore_structure(json_slots)
+        structured_report = merge_llm_narrative_slots(structured_report, restored_slots)
         report_markdown = render_standard_audit_markdown(structured_report)
     else:
-        report_markdown = raw_output
+        report_markdown = restored_output
 
     attempts = 1
     initial_issues: list[str] = []
@@ -370,9 +421,10 @@ def generate_batch_report(
             while not check["passed"] and retries_left > 0:
                 correction_prompt = _build_correction_prompt(user_prompt, check["issues"])
                 raw_retry = llm_client.generate_report(system_prompt, correction_prompt)
+                restored_retry = sanitizer.restore_text(raw_retry)
                 attempts += 1
                 retries_left -= 1
-                retry_slots = _try_parse_json_slots(raw_retry)
+                retry_slots = _try_parse_json_slots(restored_retry)
                 if retry_slots is not None:
                     structured_report = build_structured_audit_report(
                         batch_info=batch_info,
@@ -381,11 +433,14 @@ def generate_batch_report(
                         expenses=expenses,
                         reconciliation=reconciliation,
                     )
-                    structured_report = merge_llm_narrative_slots(structured_report, retry_slots)
+                    structured_report = merge_llm_narrative_slots(
+                        structured_report,
+                        sanitizer.restore_structure(retry_slots),
+                    )
                     report_markdown = render_standard_audit_markdown(structured_report)
                     check = verify_structured_findings(structured_report, whitelist)
                 else:
-                    report_markdown = raw_retry
+                    report_markdown = restored_retry
                     check = verify_report_facts(report_markdown, whitelist)
 
             status = "CORRECTED" if check["passed"] else "FLAGGED"
@@ -412,4 +467,6 @@ def generate_batch_report(
         "generated_at": generated_at,
         "verification": verification,
         "structured_report": structured_report,
+        "report_mode_used": effective_mode,
+        "sanitized_entities_count": sanitizer.sanitized_entities_count,
     }

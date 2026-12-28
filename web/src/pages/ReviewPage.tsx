@@ -1,16 +1,24 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, FileText } from 'lucide-react';
+import { ChevronDown, ChevronRight, FileDown, FileText, History, Settings2 } from 'lucide-react';
 import { AmountText } from '../components/AmountText';
-import { updateAlertReview } from '../api';
+import {
+  addVendorWhitelist,
+  getAlertReviewLogs,
+  getVendorHistory,
+  updateAlertReview,
+} from '../api';
 import type {
   AlertItem,
   DirtyRecordItem,
   ExpenseRecordItem,
   ReversalPairItem,
+  ReviewLogItem,
   ReviewStatus,
   UnmatchedReversalItem,
+  VendorHistorySummary,
   VoucherQueueItem,
 } from '../types';
+import { PaginationBar } from '../components/PaginationBar';
 import { formatShortTimestamp, getRuleMeta, yuanToCents } from '../utils/audit';
 
 const QUICK_PHRASES = [
@@ -19,10 +27,17 @@ const QUICK_PHRASES = [
   '缺少合同或验收附件，退回补充资料',
 ];
 
+const STATUS_LABEL_MAP: Record<ReviewStatus, string> = {
+  PENDING: '待复核',
+  CONFIRMED: '确认为发现',
+  FALSE_POSITIVE: '已排除',
+};
+
 const REVIEWER_STORAGE_KEY = 'lg_last_reviewer';
 const LEGACY_REVIEWER_STORAGE_KEY = 'ledgerguard_last_reviewer';
 
 export function ReviewPage({
+  batchId,
   queue,
   expenses,
   dirtyRecords,
@@ -33,8 +48,11 @@ export function ReviewPage({
   onRuleFilterChange,
   onSelectVoucher,
   onAlertsUpdated,
+  onOpenRules,
+  onOpenInquiryExport,
   onToast,
 }: {
+  batchId: number;
   queue: VoucherQueueItem[];
   expenses: ExpenseRecordItem[];
   dirtyRecords: DirtyRecordItem[];
@@ -45,25 +63,58 @@ export function ReviewPage({
   onRuleFilterChange?: (rule: string) => void;
   onSelectVoucher: (voucherId: string) => void;
   onAlertsUpdated: (updated: AlertItem[]) => void;
+  onOpenRules: () => void;
+  onOpenInquiryExport: () => void;
   onToast: (msg: string) => void;
 }) {
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'PENDING' | 'HIGH' | 'CONFIRMED' | 'FALSE_POSITIVE'>('ALL');
   const [ruleFilter, setRuleFilter] = useState<string>(initialRuleFilter || 'ALL');
   const [keyword, setKeyword] = useState('');
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
-  const [detailTab, setDetailTab] = useState<'review' | 'vendor' | 'preview'>('review');
+  const [detailTab, setDetailTab] = useState<'review' | 'vendor' | 'preview' | 'logs'>('review');
   const [reviewer, setReviewer] = useState(
     () => localStorage.getItem(REVIEWER_STORAGE_KEY) || localStorage.getItem(LEGACY_REVIEWER_STORAGE_KEY) || ''
   );
   const [comment, setComment] = useState('');
   const [decision, setDecision] = useState<ReviewStatus>('CONFIRMED');
+  const [addToWhitelist, setAddToWhitelist] = useState(false);
   const [saving, setSaving] = useState(false);
   const [batchSaving, setBatchSaving] = useState(false);
   const [showExtras, setShowExtras] = useState(false);
+  const [reviewLogs, setReviewLogs] = useState<ReviewLogItem[]>([]);
+  const [loadingLogs, setLoadingLogs] = useState(false);
+  const [vendorHistory, setVendorHistory] = useState<VendorHistorySummary | null>(null);
+  const [queuePage, setQueuePage] = useState(1);
+  const [vendorPage, setVendorPage] = useState(1);
+  const QUEUE_PAGE_SIZE = 50;
+  const VENDOR_PAGE_SIZE = 50;
 
   useEffect(() => {
     setRuleFilter(initialRuleFilter || 'ALL');
   }, [initialRuleFilter]);
+
+  // 切换批次或规则重算后清空旧勾选项，防止误批量操作
+  useEffect(() => {
+    setCheckedIds(new Set());
+    setQueuePage(1);
+  }, [batchId]);
+
+  useEffect(() => {
+    const validIds = new Set(queue.map((q) => q.voucher_id));
+    setCheckedIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [queue]);
+
+  useEffect(() => {
+    setQueuePage(1);
+  }, [statusFilter, ruleFilter, keyword]);
 
   const handleRuleFilterChange = (nextRule: string) => {
     setRuleFilter(nextRule);
@@ -109,18 +160,56 @@ export function ReviewPage({
   }, [filtered, selectedVoucherId]);
 
   useEffect(() => {
+    setVendorPage(1);
     if (current) {
       const firstAlert = current.alerts[0];
       setDecision(firstAlert?.review_status === 'PENDING' ? 'CONFIRMED' : firstAlert?.review_status || 'CONFIRMED');
       setComment(firstAlert?.review_comment || '');
+      setAddToWhitelist(false);
       if (firstAlert?.reviewer) {
         setReviewer(firstAlert.reviewer);
       } else {
         const saved = localStorage.getItem(REVIEWER_STORAGE_KEY) || localStorage.getItem(LEGACY_REVIEWER_STORAGE_KEY) || '';
         if (saved) setReviewer(saved);
       }
+      const embeddedHist = firstAlert?.vendor_history;
+      if (embeddedHist) {
+        setVendorHistory(embeddedHist);
+      } else if (current.vendor) {
+        getVendorHistory(current.vendor, batchId)
+          .then((h) => setVendorHistory(h))
+          .catch(() => setVendorHistory(null));
+      } else {
+        setVendorHistory(null);
+      }
+    } else {
+      setVendorHistory(null);
     }
-  }, [current?.voucher_id]);
+  }, [current?.voucher_id, batchId]);
+
+  const loadCurrentLogs = async () => {
+    if (!current) {
+      setReviewLogs([]);
+      return;
+    }
+    setLoadingLogs(true);
+    try {
+      const all = await Promise.all(current.alerts.map((a) => getAlertReviewLogs(a.id)));
+      const merged = all.flat().sort((a, b) => a.id - b.id);
+      setReviewLogs(merged);
+    } catch {
+      setReviewLogs([]);
+    } finally {
+      setLoadingLogs(false);
+    }
+  };
+
+  useEffect(() => {
+    if (detailTab === 'logs') {
+      loadCurrentLogs();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailTab, current?.voucher_id]);
 
   // 键盘 J / K 及方向键切换上下行
   useEffect(() => {
@@ -149,6 +238,16 @@ export function ReviewPage({
     return expenses.filter((e) => targetSet.has(e.vendor.trim().toLowerCase()));
   }, [current, expenses]);
 
+  const pagedQueue = useMemo(() => {
+    const start = (queuePage - 1) * QUEUE_PAGE_SIZE;
+    return filtered.slice(start, start + QUEUE_PAGE_SIZE);
+  }, [filtered, queuePage]);
+
+  const pagedVendorRows = useMemo(() => {
+    const start = (vendorPage - 1) * VENDOR_PAGE_SIZE;
+    return sameVendorRows.slice(start, start + VENDOR_PAGE_SIZE);
+  }, [sameVendorRows, vendorPage]);
+
   const selectedCents = useMemo(() => {
     return queue
       .filter((q) => checkedIds.has(q.voucher_id))
@@ -173,7 +272,23 @@ export function ReviewPage({
         current.alerts.map((a) => updateAlertReview(a.id, decision, cleanReviewer, comment.trim()))
       );
       if (cleanReviewer) localStorage.setItem(REVIEWER_STORAGE_KEY, cleanReviewer);
+      let whitelistErrorMsg = '';
+      if (decision === 'FALSE_POSITIVE' && addToWhitelist && current.vendor) {
+        try {
+          await addVendorWhitelist(
+            current.vendor,
+            comment.trim() || '复核排除同步加入长期白名单',
+            cleanReviewer
+          );
+          setAddToWhitelist(false);
+        } catch (wlErr) {
+          whitelistErrorMsg = wlErr instanceof Error ? wlErr.message : '加入白名单失败';
+        }
+      }
       onAlertsUpdated(updated);
+      if (detailTab === 'logs') {
+        await loadCurrentLogs();
+      }
 
       const updatedIds = new Set(updated.map((u) => u.id));
       const nextPending = filtered.find(
@@ -181,7 +296,9 @@ export function ReviewPage({
           it.voucher_id !== current.voucher_id &&
           it.alerts.some((al) => al.review_status === 'PENDING' && !updatedIds.has(al.id))
       );
-      if (nextPending) {
+      if (whitelistErrorMsg) {
+        onToast(`复核结论已保存，但加入白名单失败：${whitelistErrorMsg}`);
+      } else if (nextPending) {
         onSelectVoucher(nextPending.voucher_id);
         onToast('复核已保存，已切至下一项待复核');
       } else {
@@ -240,6 +357,25 @@ export function ReviewPage({
 
   return (
     <div className="space-y-4 pb-16">
+      <div className="flex items-center justify-end gap-2">
+        <button
+          type="button"
+          onClick={onOpenRules}
+          className="lg-btn-secondary h-8 px-3 text-xs font-medium inline-flex items-center gap-1.5 min-w-[96px] justify-center"
+        >
+          <Settings2 className="w-3.5 h-3.5" />
+          规则配置
+        </button>
+        <button
+          type="button"
+          onClick={onOpenInquiryExport}
+          className="lg-btn-secondary h-8 px-3 text-xs font-medium inline-flex items-center gap-1.5 min-w-[108px] justify-center"
+        >
+          <FileDown className="w-3.5 h-3.5" />
+          导出问询单
+        </button>
+      </div>
+
       <div className="grid grid-cols-12 gap-5 items-start">
         {/* 左侧队列（无左彩条，整行可点，复选框 stopPropagation） */}
         <div className="lg-card col-span-5 overflow-hidden">
@@ -305,7 +441,7 @@ export function ReviewPage({
                   </tr>
                 </thead>
                 <tbody>
-                  {filtered.map((item) => {
+                  {pagedQueue.map((item) => {
                     const isActive = current?.voucher_id === item.voucher_id;
                     return (
                       <tr
@@ -352,6 +488,14 @@ export function ReviewPage({
               </table>
             )}
           </div>
+          {filtered.length > QUEUE_PAGE_SIZE && (
+            <PaginationBar
+              total={filtered.length}
+              page={queuePage}
+              pageSize={QUEUE_PAGE_SIZE}
+              onPageChange={setQueuePage}
+            />
+          )}
         </div>
 
         {/* 右侧详情面板（行内页签切换，绝不弹窗套弹窗） */}
@@ -382,6 +526,12 @@ export function ReviewPage({
                   <div className="text-xs text-[#64748B] mt-1.5 tabular-nums">
                     第 {current.row_number} 行 · {current.expense_date} · {current.department} · {current.category} · {current.vendor}
                   </div>
+                  {vendorHistory && vendorHistory.prior_confirmed_count > 0 && (
+                    <div className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#FFFBEB] text-[#B45309] text-[11px] tabular-nums">
+                      <History className="w-3.5 h-3.5 shrink-0" />
+                      该往来单位在历史 {vendorHistory.prior_batch_count} 个批次中曾被确认为发现 {vendorHistory.prior_confirmed_count} 次
+                    </div>
+                  )}
                 </div>
                 <AmountText cents={current.amount_cents} large />
               </div>
@@ -391,6 +541,7 @@ export function ReviewPage({
                   { key: 'review', label: '核查与复核' },
                   { key: 'vendor', label: `同单位明细（${sameVendorRows.length}）` },
                   { key: 'preview', label: '单据预览' },
+                  { key: 'logs', label: '复核留痕' },
                 ].map((tab) => (
                   <button
                     key={tab.key}
@@ -507,6 +658,18 @@ export function ReviewPage({
                       />
                     </div>
 
+                    {decision === 'FALSE_POSITIVE' && current.vendor && (
+                      <label className="flex items-center gap-2 text-xs text-[#475569] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={addToWhitelist}
+                          onChange={(e) => setAddToWhitelist(e.target.checked)}
+                          className="accent-[#0057FF] w-4 h-4"
+                        />
+                        同步将该往来单位（{current.vendor}）加入长期白名单（后续不再提示）
+                      </label>
+                    )}
+
                     <div className="flex items-center justify-between pt-1">
                       <span className="text-[11px] text-[#94A3B8]">
                         快捷键：J / K 或方向键上下切换
@@ -537,7 +700,7 @@ export function ReviewPage({
                       </tr>
                     </thead>
                     <tbody>
-                      {sameVendorRows.map((row) => (
+                      {pagedVendorRows.map((row) => (
                         <tr
                           key={`${row.voucher_id}-${row.row_number}`}
                           className={`h-[40px] border-b border-[#F1F5F9] last:border-0 ${
@@ -561,6 +724,14 @@ export function ReviewPage({
                   </table>
                 </div>
               )}
+              {detailTab === 'vendor' && sameVendorRows.length > VENDOR_PAGE_SIZE && (
+                <PaginationBar
+                  total={sameVendorRows.length}
+                  page={vendorPage}
+                  pageSize={VENDOR_PAGE_SIZE}
+                  onPageChange={setVendorPage}
+                />
+              )}
 
               {detailTab === 'preview' && (
                 <div
@@ -582,6 +753,43 @@ export function ReviewPage({
                   {current.note && (
                     <div className="mt-4 text-xs text-[#64748B] max-w-md">
                       摘要：{current.note}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {detailTab === 'logs' && (
+                <div className="border border-[#E2E8F0] rounded-xl p-4 max-h-[380px] overflow-y-auto">
+                  {loadingLogs ? (
+                    <div className="py-10 text-center text-xs text-[#94A3B8]">加载复核留痕中…</div>
+                  ) : reviewLogs.length === 0 ? (
+                    <div className="py-10 text-center text-xs text-[#94A3B8]">
+                      暂无复核变更记录（保存复核后自动追加不可变留痕）
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {reviewLogs.map((log) => (
+                        <div
+                          key={log.id}
+                          className="px-3.5 py-2.5 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] text-xs space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-[#0F172A]">
+                              {STATUS_LABEL_MAP[log.old_status] || log.old_status} →{' '}
+                              <span className="text-[#0057FF]">
+                                {STATUS_LABEL_MAP[log.new_status] || log.new_status}
+                              </span>
+                            </span>
+                            <span className="text-[#94A3B8] tabular-nums">
+                              {log.reviewer ? `${log.reviewer} · ` : ''}
+                              {formatShortTimestamp(log.created_at)}
+                            </span>
+                          </div>
+                          {log.comment && (
+                            <div className="text-[#475569] leading-relaxed">{log.comment}</div>
+                          )}
+                        </div>
+                      ))}
                     </div>
                   )}
                 </div>

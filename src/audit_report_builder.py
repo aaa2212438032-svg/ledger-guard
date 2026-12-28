@@ -29,6 +29,7 @@ _RULE_CATEGORY_MAP: dict[str, str] = {
     "keyword_red_flags": "keyword_red_flags",
     "split_approvals": "split_approvals",
     "split_approvals_window": "split_approvals",  # 同日/跨日拆单合并为同一类控制缺陷
+    "near_threshold": "near_threshold",
     "amount_outliers": "amount_outliers",
     "timing_anomalies": "timing_anomalies",
 }
@@ -62,10 +63,21 @@ _CATEGORY_SPECS: dict[str, dict[str, str]] = {
         "control_area": "分级授权与审批控制",
         "default_owner": "财务总监及业务部门负责人",
         "default_due": "15 日内",
-        "criteria": "分级授权矩阵要求同一事项或连续周期内对同一供应商累计金额达审批阈值时须升级审批。",
-        "cause": "审批系统仅按单笔金额触发授权流，未按“部门 + 供应商 + 滑动时间窗口”汇总监控。",
+        "criteria": "分级授权矩阵要求同一事项或连续周期内对同一往来单位累计金额达审批阈值时须升级审批。",
+        "cause": "审批系统仅按单笔金额触发授权流，未按“部门 + 往来单位 + 滑动时间窗口”汇总监控。",
         "effect": "高额支出可能绕过管理层把关，削弱预算控制有效性并增加利益输送隐患。",
-        "recommendation": "补办跨日累计超阈单据的升级审批手续；在 ERP/报销平台配置跨日合并金额预警与升级审批流。",
+        "recommendation": "补办跨日累计超阈单据的升级审批手续；在报销平台配置跨日合并金额预警与升级审批流。",
+    },
+    "near_threshold": {
+        "default_title": "存在多笔紧贴审批权限线的卡线规避审批线索",
+        "rating": "Medium",
+        "control_area": "分级授权与审批控制",
+        "default_owner": "业务部门负责人及财务主管",
+        "default_due": "15 日内",
+        "criteria": "企业费用审批制度要求严禁通过人为压低单笔金额至审批线下方的方式规避上级复核。",
+        "cause": "审批流仅按固定金额线机械卡控，未对同部门同往来单位频繁落入权限线 90%–100% 区间的单据实施复核预警。",
+        "effect": "可能导致多笔大额采购或招待支出持续绕过高级别授权复核，形成授权控制漏洞。",
+        "recommendation": "核查涉事卡线凭证对应的真实合同与业务背景；对高频紧贴权限线单据增设二级抽核机制。",
     },
     "amount_outliers": {
         "default_title": "部分费用类别出现显著偏离日常区间的大额支出",
@@ -107,6 +119,7 @@ _CATEGORY_ORDER = (
     "keyword_red_flags",
     "bank_reconciliation",
     "split_approvals",
+    "near_threshold",
     "amount_outliers",
     "timing_anomalies",
 )

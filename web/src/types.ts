@@ -47,6 +47,16 @@ export interface DirtyRecordItem {
   reasons: string[];
 }
 
+export type ReportMode = 'auto' | 'offline' | 'cloud_masked' | 'local_llm';
+
+export interface VendorHistorySummary {
+  vendor_name: string;
+  normalized_vendor: string;
+  prior_confirmed_count: number;
+  prior_batch_count: number;
+  latest_batch_id: number | null;
+}
+
 export interface AlertItem {
   id: number;
   batch_id: number;
@@ -58,6 +68,7 @@ export interface AlertItem {
   reviewer: string;
   review_comment: string;
   reviewed_at: string;
+  vendor_history?: VendorHistorySummary | null;
 }
 
 export interface DepartmentSummaryItem {
@@ -128,6 +139,7 @@ export interface UploadAuditResponse {
   active_procedures: string[];
   skipped_procedures: SkippedProcedureItem[];
   table_reconciliation: TableReconciliationInfo | null;
+  whitelist_exempt_count?: number;
 }
 
 export interface BatchMetadataResponse {
@@ -137,6 +149,7 @@ export interface BatchMetadataResponse {
   unmatched_reversals: UnmatchedReversalItem[];
   skipped_procedures: SkippedProcedureItem[];
   audit_params: Record<string, unknown>;
+  whitelist_exempt_count?: number;
 }
 
 export interface ReauditBatchResponse {
@@ -144,6 +157,65 @@ export interface ReauditBatchResponse {
   alert_count: number;
   alerts: AlertItem[];
   audit_params: Record<string, unknown>;
+  whitelist_exempt_count?: number;
+}
+
+export interface ReportModeOption {
+  key: 'offline' | 'cloud_masked' | 'local_llm';
+  label: string;
+  available: boolean;
+  description: string;
+}
+
+export interface ReportCapabilitiesResponse {
+  default_mode: 'offline' | 'cloud_masked' | 'local_llm';
+  offline_available: boolean;
+  cloud_masked_available: boolean;
+  local_llm_available: boolean;
+  modes: ReportModeOption[];
+}
+
+export interface CategoryThresholdItem {
+  category: string;
+  threshold_cents: number;
+  threshold: string;
+  updated_at: string;
+}
+
+export interface VendorWhitelistItem {
+  id: number;
+  vendor_name: string;
+  normalized_vendor: string;
+  reason: string;
+  added_by: string;
+  created_at: string;
+}
+
+export interface CustomKeywordItem {
+  id: number;
+  keyword: string;
+  risk_level: '中风险' | '高风险';
+  note: string;
+  created_at: string;
+}
+
+export interface InquiryDepartmentItem {
+  department: string;
+  voucher_count: number;
+  total_amount: string;
+  high_risk_count: number;
+}
+
+export interface ReviewLogItem {
+  id: number;
+  alert_id: number | null;
+  batch_id: number;
+  voucher_id: string;
+  old_status: ReviewStatus;
+  new_status: ReviewStatus;
+  reviewer: string;
+  comment: string;
+  created_at: string;
 }
 
 export interface ReconciliationSummary {
@@ -275,6 +347,8 @@ export interface BatchReportResponse {
   generated_at: string;
   verification: ReportVerification | null;
   structured_report: StructuredAuditReport | null;
+  report_mode_used?: string;
+  sanitized_entities_count?: number;
 }
 
 export interface IngestSheetInfo {

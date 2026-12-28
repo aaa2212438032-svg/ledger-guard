@@ -1,6 +1,7 @@
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import { ArrowRight, Download } from 'lucide-react';
 import { AmountText } from '../components/AmountText';
+import { PaginationBar } from '../components/PaginationBar';
 import { triggerBlobDownload } from '../api';
 import type { ExpenseRecordItem, VoucherQueueItem } from '../types';
 import { yuanToCents } from '../utils/audit';
@@ -21,6 +22,13 @@ export function LedgerPage({
   const [stateFilter, setStateFilter] = useState<'ALL' | 'FLAGGED' | 'CLEAN'>('ALL');
   const [keyword, setKeyword] = useState('');
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+
+  useEffect(() => {
+    setPage(1);
+    setExpandedKey(null);
+  }, [batchId, deptFilter, catFilter, stateFilter, keyword, pageSize]);
 
   const flaggedMap = useMemo(() => {
     const map = new Map<string, VoucherQueueItem>();
@@ -58,6 +66,11 @@ export function LedgerPage({
     () => filtered.reduce((s, e) => s + (e.amount_cents ?? yuanToCents(e.amount)), 0),
     [filtered]
   );
+
+  const pagedRows = useMemo(() => {
+    const start = (page - 1) * pageSize;
+    return filtered.slice(start, start + pageSize);
+  }, [filtered, page, pageSize]);
 
   const handleExportCsv = () => {
     const header = ['行号', '凭证号', '日期', '部门', '费用类别', '往来单位', '金额', '摘要', '状态'];
@@ -158,14 +171,14 @@ export function LedgerPage({
               </tr>
             </thead>
             <tbody>
-              {filtered.length === 0 ? (
+              {pagedRows.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="py-12 text-center text-sm text-[#64748B]">
                     无匹配记录
                   </td>
                 </tr>
               ) : (
-                filtered.map((e) => {
+                pagedRows.map((e) => {
                   const rowKey = `${e.voucher_id}-${e.row_number}`;
                   const hit = flaggedMap.get(e.voucher_id);
                   const isExpanded = expandedKey === rowKey;
@@ -256,6 +269,13 @@ export function LedgerPage({
             </tbody>
           </table>
         </div>
+        <PaginationBar
+          total={filtered.length}
+          page={page}
+          pageSize={pageSize}
+          onPageChange={setPage}
+          onPageSizeChange={setPageSize}
+        />
       </div>
     </div>
   );

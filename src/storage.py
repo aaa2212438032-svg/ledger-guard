@@ -16,6 +16,8 @@ from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
+from src.normalizer import normalize_vendor_name
+
 CENT_FACTOR = Decimal("100")
 CENT_QUANT = Decimal("0.01")
 VALID_REVIEW_STATUSES = ("PENDING", "CONFIRMED", "FALSE_POSITIVE")
@@ -161,6 +163,46 @@ def init_db(db_path: str | Path) -> None:
                     generated_at TEXT NOT NULL,
                     FOREIGN KEY (batch_id) REFERENCES import_batches(id)
                 );
+
+                CREATE TABLE IF NOT EXISTS category_thresholds (
+                    category TEXT PRIMARY KEY,
+                    threshold_cents INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS vendor_whitelist (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    vendor_name TEXT NOT NULL UNIQUE,
+                    normalized_vendor TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    added_by TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_vendor_whitelist_norm
+                    ON vendor_whitelist(normalized_vendor);
+
+                CREATE TABLE IF NOT EXISTS custom_keywords (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    keyword TEXT NOT NULL UNIQUE,
+                    risk_level TEXT NOT NULL DEFAULT '中风险',
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS review_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    alert_id INTEGER NULL,
+                    batch_id INTEGER NOT NULL,
+                    voucher_id TEXT NOT NULL DEFAULT '',
+                    old_status TEXT NOT NULL,
+                    new_status TEXT NOT NULL,
+                    reviewer TEXT NOT NULL DEFAULT '',
+                    comment TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (alert_id) REFERENCES audit_alerts(id) ON DELETE SET NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_review_logs_alert
+                    ON review_logs(alert_id, id);
                 """
             )
             # 幂等无损增量迁移：兼容 v0.2-v2.2 老库中尚未包含复核字段的 audit_alerts 表
@@ -342,6 +384,20 @@ def get_alert_by_id(db_path: str | Path, alert_id: int) -> dict[str, Any] | None
         conn.close()
 
 
+def _extract_primary_voucher_id(details_json: str) -> str:
+    try:
+        details = json.loads(details_json or "{}")
+    except ValueError:
+        return ""
+    if not isinstance(details, dict):
+        return ""
+    if isinstance(details.get("voucher_ids"), list) and details["voucher_ids"]:
+        return str(details["voucher_ids"][0])
+    if details.get("voucher_id"):
+        return str(details["voucher_id"])
+    return ""
+
+
 def update_alert_review(
     db_path: str | Path,
     alert_id: int,
@@ -349,17 +405,35 @@ def update_alert_review(
     reviewer: str,
     review_comment: str,
 ) -> dict[str, Any] | None:
-    """更新指定告警的人工复核处置状态与说明，自动记录 UTC ISO 时间戳并返回更新后的完整告警对象。"""
+    """更新指定告警的人工复核处置状态与说明，并在同一事务内只追加写入不可变 review_logs 留痕。"""
     if review_status not in VALID_REVIEW_STATUSES:
         raise ValueError(
             f"非法的复核状态：{review_status}，仅允许 {', '.join(VALID_REVIEW_STATUSES)}"
         )
 
     reviewed_at = _utc_now_iso()
+    clean_reviewer = str(reviewer).strip()
+    clean_comment = str(review_comment).strip()
     conn = get_connection(db_path)
     try:
         with conn:
-            cursor = conn.execute(
+            prev = conn.execute(
+                """
+                SELECT batch_id, details_json, review_status
+                FROM audit_alerts
+                WHERE id = ?
+                LIMIT 1
+                """,
+                (alert_id,),
+            ).fetchone()
+            if prev is None:
+                return None
+
+            old_status = str(prev["review_status"] or "PENDING")
+            voucher_id = _extract_primary_voucher_id(str(prev["details_json"] or "{}"))
+            batch_id = int(prev["batch_id"])
+
+            conn.execute(
                 """
                 UPDATE audit_alerts
                 SET review_status = ?, reviewer = ?, review_comment = ?, reviewed_at = ?
@@ -367,14 +441,30 @@ def update_alert_review(
                 """,
                 (
                     review_status,
-                    str(reviewer).strip(),
-                    str(review_comment).strip(),
+                    clean_reviewer,
+                    clean_comment,
                     reviewed_at,
                     alert_id,
                 ),
             )
-            if cursor.rowcount == 0:
-                return None
+            conn.execute(
+                """
+                INSERT INTO review_logs (
+                    alert_id, batch_id, voucher_id, old_status, new_status,
+                    reviewer, comment, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    alert_id,
+                    batch_id,
+                    voucher_id,
+                    old_status,
+                    review_status,
+                    clean_reviewer,
+                    clean_comment,
+                    reviewed_at,
+                ),
+            )
 
         row = conn.execute(
             """
@@ -1086,5 +1176,445 @@ def delete_batch(db_path: str | Path, batch_id: int) -> bool:
             conn.execute("DELETE FROM batch_metadata WHERE batch_id = ?", (batch_id,))
             conn.execute("DELETE FROM import_batches WHERE id = ?", (batch_id,))
             return True
+    finally:
+        conn.close()
+
+
+# ==============================================================================
+# v4.3 企业规则配置（分科目审批线 / 长期白名单 / 自定义敏感词）与只追加复核留痕
+# ==============================================================================
+
+
+def list_category_thresholds(db_path: str | Path) -> list[dict[str, Any]]:
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT category, threshold_cents, updated_at FROM category_thresholds ORDER BY category ASC"
+        ).fetchall()
+        return [
+            {
+                "category": str(r["category"]),
+                "threshold_cents": int(r["threshold_cents"]),
+                "threshold": cents_to_yuan(int(r["threshold_cents"])),
+                "updated_at": str(r["updated_at"]),
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def get_category_threshold_map(db_path: str | Path) -> dict[str, Decimal]:
+    return {item["category"]: item["threshold"] for item in list_category_thresholds(db_path)}
+
+
+def upsert_category_threshold(
+    db_path: str | Path,
+    category: str,
+    threshold_yuan: Decimal,
+) -> dict[str, Any]:
+    clean_cat = str(category or "").strip()
+    if not clean_cat:
+        raise ValueError("费用类别名称不能为空")
+    cents = yuan_to_cents(threshold_yuan)
+    if cents <= 0:
+        raise ValueError("审批权限线必须大于 0")
+    now_iso = _utc_now_iso()
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO category_thresholds (category, threshold_cents, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(category) DO UPDATE SET
+                    threshold_cents = excluded.threshold_cents,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_cat, cents, now_iso),
+            )
+        return {
+            "category": clean_cat,
+            "threshold_cents": cents,
+            "threshold": cents_to_yuan(cents),
+            "updated_at": now_iso,
+        }
+    finally:
+        conn.close()
+
+
+def delete_category_threshold(db_path: str | Path, category: str) -> bool:
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            cur = conn.execute(
+                "DELETE FROM category_thresholds WHERE category = ?",
+                (str(category or "").strip(),),
+            )
+            return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def list_vendor_whitelist(db_path: str | Path) -> list[dict[str, Any]]:
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, vendor_name, normalized_vendor, reason, added_by, created_at
+            FROM vendor_whitelist
+            ORDER BY id DESC
+            """
+        ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "vendor_name": str(r["vendor_name"]),
+                "normalized_vendor": str(r["normalized_vendor"]),
+                "reason": str(r["reason"] or ""),
+                "added_by": str(r["added_by"] or ""),
+                "created_at": str(r["created_at"]),
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def get_whitelisted_normalized_set(db_path: str | Path) -> set[str]:
+    items = list_vendor_whitelist(db_path)
+    result: set[str] = set()
+    for it in items:
+        if it["normalized_vendor"]:
+            result.add(it["normalized_vendor"].lower())
+        if it["vendor_name"]:
+            result.add(it["vendor_name"].strip().lower())
+    return result
+
+
+def add_vendor_whitelist(
+    db_path: str | Path,
+    vendor_name: str,
+    reason: str = "",
+    added_by: str = "",
+) -> dict[str, Any]:
+    clean_name = str(vendor_name or "").strip()
+    if not clean_name:
+        raise ValueError("往来单位名称不能为空")
+    norm_v = (normalize_vendor_name(clean_name) or clean_name).strip().lower()
+    now_iso = _utc_now_iso()
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO vendor_whitelist (
+                    vendor_name, normalized_vendor, reason, added_by, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(vendor_name) DO UPDATE SET
+                    normalized_vendor = excluded.normalized_vendor,
+                    reason = CASE WHEN excluded.reason != '' THEN excluded.reason ELSE vendor_whitelist.reason END,
+                    added_by = CASE WHEN excluded.added_by != '' THEN excluded.added_by ELSE vendor_whitelist.added_by END
+                """,
+                (clean_name, norm_v, str(reason or "").strip(), str(added_by or "").strip(), now_iso),
+            )
+            row = conn.execute(
+                """
+                SELECT id, vendor_name, normalized_vendor, reason, added_by, created_at
+                FROM vendor_whitelist
+                WHERE vendor_name = ?
+                LIMIT 1
+                """,
+                (clean_name,),
+            ).fetchone()
+        return {
+            "id": int(row["id"]),
+            "vendor_name": str(row["vendor_name"]),
+            "normalized_vendor": str(row["normalized_vendor"]),
+            "reason": str(row["reason"] or ""),
+            "added_by": str(row["added_by"] or ""),
+            "created_at": str(row["created_at"]),
+        }
+    finally:
+        conn.close()
+
+
+def delete_vendor_whitelist(db_path: str | Path, entry_id: int) -> bool:
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            cur = conn.execute("DELETE FROM vendor_whitelist WHERE id = ?", (int(entry_id),))
+            return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def list_custom_keywords(db_path: str | Path) -> list[dict[str, Any]]:
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, keyword, risk_level, note, created_at
+            FROM custom_keywords
+            ORDER BY id DESC
+            """
+        ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "keyword": str(r["keyword"]),
+                "risk_level": str(r["risk_level"] or "中风险"),
+                "note": str(r["note"] or ""),
+                "created_at": str(r["created_at"]),
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def add_custom_keyword(
+    db_path: str | Path,
+    keyword: str,
+    risk_level: str = "中风险",
+    note: str = "",
+) -> dict[str, Any]:
+    clean_kw = str(keyword or "").strip()
+    if not clean_kw:
+        raise ValueError("敏感关键词不能为空")
+    level = "高风险" if str(risk_level).strip() == "高风险" else "中风险"
+    now_iso = _utc_now_iso()
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO custom_keywords (keyword, risk_level, note, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(keyword) DO UPDATE SET
+                    risk_level = excluded.risk_level,
+                    note = excluded.note
+                """,
+                (clean_kw, level, str(note or "").strip(), now_iso),
+            )
+            row = conn.execute(
+                "SELECT id, keyword, risk_level, note, created_at FROM custom_keywords WHERE keyword = ? LIMIT 1",
+                (clean_kw,),
+            ).fetchone()
+        return {
+            "id": int(row["id"]),
+            "keyword": str(row["keyword"]),
+            "risk_level": str(row["risk_level"]),
+            "note": str(row["note"] or ""),
+            "created_at": str(row["created_at"]),
+        }
+    finally:
+        conn.close()
+
+
+def delete_custom_keyword(db_path: str | Path, keyword_id: int) -> bool:
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            cur = conn.execute("DELETE FROM custom_keywords WHERE id = ?", (int(keyword_id),))
+            return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def get_alert_review_logs(db_path: str | Path, alert_id: int) -> list[dict[str, Any]]:
+    """只读查询指定疑点的不可变复核留痕轨迹（按时间正序）。"""
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, alert_id, batch_id, voucher_id, old_status, new_status,
+                   reviewer, comment, created_at
+            FROM review_logs
+            WHERE alert_id = ?
+            ORDER BY id ASC
+            """,
+            (int(alert_id),),
+        ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "alert_id": int(r["alert_id"]) if r["alert_id"] is not None else None,
+                "batch_id": int(r["batch_id"]),
+                "voucher_id": str(r["voucher_id"] or ""),
+                "old_status": str(r["old_status"]),
+                "new_status": str(r["new_status"]),
+                "reviewer": str(r["reviewer"] or ""),
+                "comment": str(r["comment"] or ""),
+                "created_at": str(r["created_at"]),
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def _extract_vendors_from_alert_details(details: dict[str, Any]) -> list[str]:
+    vendors: list[str] = []
+    if isinstance(details.get("vendors_involved"), list):
+        vendors.extend(str(v) for v in details["vendors_involved"] if v)
+    if details.get("vendor"):
+        vendors.append(str(details["vendor"]))
+    fp = details.get("fingerprint")
+    if isinstance(fp, dict) and fp.get("vendor"):
+        vendors.append(str(fp["vendor"]))
+    grp = details.get("group")
+    if isinstance(grp, dict):
+        if grp.get("vendor"):
+            vendors.append(str(grp["vendor"]))
+        if isinstance(grp.get("vendors_involved"), list):
+            vendors.extend(str(v) for v in grp["vendors_involved"] if v)
+    return list(dict.fromkeys(v.strip() for v in vendors if v and v.strip()))
+
+
+def get_vendor_history(
+    db_path: str | Path,
+    vendor_name: str,
+    exclude_batch_id: int | None = None,
+) -> dict[str, Any]:
+    """按规范化往来单位名统计非当前历史批次中“确认为发现”的次数与批次数。"""
+    clean_name = str(vendor_name or "").strip()
+    norm_target = (normalize_vendor_name(clean_name) or clean_name).strip().lower()
+    if not norm_target:
+        return {
+            "vendor_name": clean_name,
+            "normalized_vendor": "",
+            "prior_confirmed_count": 0,
+            "prior_batch_count": 0,
+            "latest_batch_id": None,
+        }
+
+    conn = get_connection(db_path)
+    try:
+        if exclude_batch_id is not None:
+            rows = conn.execute(
+                """
+                SELECT batch_id, details_json
+                FROM audit_alerts
+                WHERE review_status = 'CONFIRMED' AND batch_id != ?
+                ORDER BY batch_id DESC, id DESC
+                """,
+                (int(exclude_batch_id),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT batch_id, details_json
+                FROM audit_alerts
+                WHERE review_status = 'CONFIRMED'
+                ORDER BY batch_id DESC, id DESC
+                """
+            ).fetchall()
+
+        matched_count = 0
+        matched_batches: list[int] = []
+        for r in rows:
+            try:
+                details = json.loads(r["details_json"] or "{}")
+            except ValueError:
+                continue
+            alert_vendors = _extract_vendors_from_alert_details(details)
+            hit = False
+            for av in alert_vendors:
+                norm_av = (normalize_vendor_name(av) or av).strip().lower()
+                if norm_av == norm_target or av.strip().lower() == clean_name.lower():
+                    hit = True
+                    break
+            if hit:
+                matched_count += 1
+                bid = int(r["batch_id"])
+                if bid not in matched_batches:
+                    matched_batches.append(bid)
+
+        return {
+            "vendor_name": clean_name,
+            "normalized_vendor": norm_target,
+            "prior_confirmed_count": matched_count,
+            "prior_batch_count": len(matched_batches),
+            "latest_batch_id": max(matched_batches) if matched_batches else None,
+        }
+    finally:
+        conn.close()
+
+
+def get_vendor_history_batch(
+    db_path: str | Path,
+    vendor_names: list[str],
+    exclude_batch_id: int | None = None,
+) -> dict[str, dict[str, Any]]:
+    """批量查询多个往来单位的历史“确认为发现”统计（仅 1 次 SQL 查询，彻底消除 N+1 全表扫描）。"""
+    clean_targets: dict[str, tuple[str, str]] = {}
+    for raw in vendor_names:
+        c = str(raw or "").strip()
+        if not c:
+            continue
+        key = c.lower()
+        if key not in clean_targets:
+            norm = (normalize_vendor_name(c) or c).strip().lower()
+            clean_targets[key] = (c, norm)
+
+    if not clean_targets:
+        return {}
+
+    counts: dict[str, int] = {k: 0 for k in clean_targets}
+    batches_by_key: dict[str, set[int]] = {k: set() for k in clean_targets}
+    norm_to_keys: dict[str, list[str]] = {}
+    for k, (_, norm) in clean_targets.items():
+        norm_to_keys.setdefault(norm, []).append(k)
+        norm_to_keys.setdefault(k, []).append(k)
+
+    conn = get_connection(db_path)
+    try:
+        if exclude_batch_id is not None:
+            rows = conn.execute(
+                """
+                SELECT batch_id, details_json
+                FROM audit_alerts
+                WHERE review_status = 'CONFIRMED' AND batch_id != ?
+                """,
+                (int(exclude_batch_id),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT batch_id, details_json
+                FROM audit_alerts
+                WHERE review_status = 'CONFIRMED'
+                """
+            ).fetchall()
+
+        for r in rows:
+            try:
+                details = json.loads(r["details_json"] or "{}")
+            except ValueError:
+                continue
+            bid = int(r["batch_id"])
+            matched_keys: set[str] = set()
+            for av in _extract_vendors_from_alert_details(details):
+                low_av = av.strip().lower()
+                norm_av = (normalize_vendor_name(av) or av).strip().lower()
+                for mk in norm_to_keys.get(norm_av, ()):
+                    matched_keys.add(mk)
+                for mk in norm_to_keys.get(low_av, ()):
+                    matched_keys.add(mk)
+            for mk in matched_keys:
+                counts[mk] += 1
+                batches_by_key[mk].add(bid)
+
+        return {
+            key: {
+                "vendor_name": clean_name,
+                "normalized_vendor": norm,
+                "prior_confirmed_count": counts[key],
+                "prior_batch_count": len(batches_by_key[key]),
+                "latest_batch_id": max(batches_by_key[key]) if batches_by_key[key] else None,
+            }
+            for key, (clean_name, norm) in clean_targets.items()
+        }
     finally:
         conn.close()

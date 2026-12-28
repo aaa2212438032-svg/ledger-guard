@@ -62,8 +62,12 @@ class OpenAICompatibleLLMClient:
     def model_name(self) -> str:
         return self._model
 
+    def is_configured(self) -> bool:
+        """返回当前是否配置了有效的非占位符 API Key。"""
+        return bool(self._api_key) and self._api_key not in PLACEHOLDER_KEYS
+
     def _validate_config(self) -> None:
-        if not self._api_key or self._api_key in PLACEHOLDER_KEYS:
+        if not self.is_configured():
             raise LLMConfigError(
                 "尚未配置有效的 LLM_API_KEY。请在项目根目录复制 .env.example 为 .env 并填入真实 API Key。"
             )
@@ -93,3 +97,67 @@ class OpenAICompatibleLLMClient:
             raise
         except Exception as exc:
             raise LLMServiceError("调用大模型服务失败或超时，请稍后重试") from exc
+
+
+def _is_local_endpoint(url: str) -> bool:
+    low = (url or "").strip().lower()
+    return any(
+        host in low
+        for host in ("127.0.0.1", "localhost", "0.0.0.0", "192.168.", "10.", "172.16.")
+    )
+
+
+def build_local_llm_client() -> OpenAICompatibleLLMClient:
+    """构建面向内网/本地私有模型的 OpenAI 兼容客户端（不写死特定厂商模型名）。"""
+    load_dotenv()
+    local_url = (
+        os.getenv("LLM_LOCAL_BASE_URL", "").strip()
+        or (os.getenv("LLM_BASE_URL", "").strip() if _is_local_endpoint(os.getenv("LLM_BASE_URL", "")) else "")
+    )
+    if not local_url:
+        raise LLMConfigError("尚未配置本地私有模型地址（LLM_LOCAL_BASE_URL）。")
+    local_key = os.getenv("LLM_LOCAL_API_KEY", "").strip() or "local-private-key"
+    local_model = os.getenv("LLM_LOCAL_MODEL", "").strip() or os.getenv("LLM_MODEL", "").strip() or "local-model"
+    return OpenAICompatibleLLMClient(
+        api_key=local_key,
+        base_url=local_url,
+        model=local_model,
+    )
+
+
+def get_report_capabilities() -> dict[str, object]:
+    """返回当前后端支持的报告生成模式与可用状态（绝不泄露任何密钥或具体模型品牌名）。"""
+    load_dotenv()
+    raw_key = os.getenv("LLM_API_KEY", "").strip()
+    cloud_available = bool(raw_key) and raw_key not in PLACEHOLDER_KEYS
+    local_url = os.getenv("LLM_LOCAL_BASE_URL", "").strip()
+    base_url = os.getenv("LLM_BASE_URL", "").strip()
+    local_available = bool(local_url) or _is_local_endpoint(base_url)
+
+    default_mode = "cloud_masked" if cloud_available else ("local_llm" if local_available else "offline")
+    return {
+        "default_mode": default_mode,
+        "offline_available": True,
+        "cloud_masked_available": cloud_available,
+        "local_llm_available": local_available,
+        "modes": [
+            {
+                "key": "offline",
+                "label": "纯离线标准模板",
+                "available": True,
+                "description": "零外网请求，按内部审计准则确定性生成报告",
+            },
+            {
+                "key": "cloud_masked",
+                "label": "已脱敏云端辅助",
+                "available": cloud_available,
+                "description": "外发前自动替换实体名称并剔除原始自由文本摘要",
+            },
+            {
+                "key": "local_llm",
+                "label": "本地私有模型",
+                "available": local_available,
+                "description": "连接内网自部署兼容接口，数据不出内网",
+            },
+        ],
+    }

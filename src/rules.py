@@ -177,20 +177,27 @@ def detect_split_approvals(
     enable_fuzzy_vendor: bool = False,
     min_single_ratio: Decimal = Decimal("0"),
     exclude_exact_duplicates: bool = False,
+    category_thresholds: dict[str, Decimal] | None = None,
 ) -> list[dict[str, Any]]:
-    """规则 2：检测疑似拆单绕过审批线（支持同日、跨日滑动窗口、实体归一化与零星单据过滤）。
+    """规则 2：检测疑似拆单绕过审批线（支持同日、跨日滑动窗口、分科目审批线、实体归一化与零星单据过滤）。
 
     参数:
         clean_records: 清洗后的合法记录列表
-        threshold: 单笔审批线阈值（默认 Decimal("5000")）
+        threshold: 默认单笔审批线阈值（默认 Decimal("5000")）
         min_count: 触发拆单的最少笔数（默认 2）
         window_days: 滑动时间窗口天数（默认 1 天即“同日拆单”，保证 v0.1 100% 向后兼容）
         enable_fuzzy_vendor: 是否在同部门内先用并查集聚类供应商变体（默认 False 保持兼容）
-        min_single_ratio: 参与拆单的单笔金额下限比例（相对于 threshold，默认 0 保持兼容；
-                          v3.2 推荐 0.30 即单笔 >= 1500 元，防止正常小额消费被卷入凑数）
+        min_single_ratio: 参与拆单的单笔金额下限比例（相对于有效阈值，默认 0 保持兼容）
         exclude_exact_duplicates: 是否在拆单累加前剔除同日同供应商同金额的重复报销副单（默认 False）
+        category_thresholds: 可选的分费用类别审批线映射（优先覆盖全局 threshold）
     """
-    min_single_amount = threshold * min_single_ratio
+    cat_map = {str(k).strip(): v for k, v in (category_thresholds or {}).items() if str(k).strip()}
+
+    def _effective_threshold(rec: dict[str, Any]) -> Decimal:
+        if not cat_map:
+            return threshold
+        cat = str(rec.get("category", "")).strip()
+        return cat_map.get(cat, threshold)
 
     # 若开启实体归一化，按部门独立聚类供应商名称
     dept_vendor_map: dict[str, dict[str, str]] = {}
@@ -207,14 +214,16 @@ def detect_split_approvals(
         return dept_vendor_map.get(rec["department"], {}).get(rec["vendor"], rec["vendor"])
 
     if window_days <= 1:
-        groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+        groups: dict[tuple[str, str, str, Decimal], list[dict[str, Any]]] = defaultdict(list)
         for record in clean_records:
-            if min_single_amount <= record["amount"] < threshold:
-                key = (record["expense_date"], record["department"], _group_vendor(record))
+            eff_t = _effective_threshold(record)
+            min_single_amount = eff_t * min_single_ratio
+            if min_single_amount <= record["amount"] < eff_t:
+                key = (record["expense_date"], record["department"], _group_vendor(record), eff_t)
                 groups[key].append(record)
 
         alerts: list[dict[str, Any]] = []
-        for (expense_date, department, vendor), items in groups.items():
+        for (expense_date, department, vendor, eff_t), items in groups.items():
             working = sorted(items, key=lambda r: r["row_number"])
             if exclude_exact_duplicates:
                 seen_dup: set[tuple[str, Decimal]] = set()
@@ -230,7 +239,7 @@ def detect_split_approvals(
             if len(working) < min_count:
                 continue
             total_amount = sum((item["amount"] for item in working), start=Decimal("0"))
-            if total_amount >= threshold:
+            if total_amount >= eff_t:
                 alerts.append(
                     {
                         "group": {
@@ -240,7 +249,7 @@ def detect_split_approvals(
                         },
                         "count": len(working),
                         "total_amount": total_amount,
-                        "threshold": threshold,
+                        "threshold": eff_t,
                         "voucher_ids": [item["voucher_id"] for item in working],
                         "row_numbers": [item["row_number"] for item in working],
                     }
@@ -256,20 +265,22 @@ def detect_split_approvals(
         return alerts
 
     # 跨日滑动时间窗口模式（window_days > 1）
-    dept_vendor_groups: dict[tuple[str, str], list[tuple[date, dict[str, Any]]]] = defaultdict(list)
+    dept_vendor_groups: dict[tuple[str, str, Decimal], list[tuple[date, dict[str, Any]]]] = defaultdict(list)
     for record in clean_records:
-        if not (min_single_amount <= record["amount"] < threshold):
+        eff_t = _effective_threshold(record)
+        min_single_amount = eff_t * min_single_ratio
+        if not (min_single_amount <= record["amount"] < eff_t):
             continue
         parsed_date = _parse_iso_date(record["expense_date"])
         if parsed_date is None:
             continue
-        key = (record["department"], _group_vendor(record))
+        key = (record["department"], _group_vendor(record), eff_t)
         dept_vendor_groups[key].append((parsed_date, record))
 
     max_span = timedelta(days=window_days)
     alerts = []
 
-    for (department, vendor), dated_items in dept_vendor_groups.items():
+    for (department, vendor, eff_t), dated_items in dept_vendor_groups.items():
         dated_items.sort(key=lambda pair: (pair[0], pair[1]["row_number"]))
 
         if exclude_exact_duplicates:
@@ -301,7 +312,7 @@ def detect_split_approvals(
             if len(window_slice) < min_count:
                 continue
             total_amount = sum((rec["amount"] for _, rec in window_slice), start=Decimal("0"))
-            if total_amount >= threshold:
+            if total_amount >= eff_t:
                 sig = frozenset((rec["row_number"], rec["voucher_id"]) for _, rec in window_slice)
                 candidates.append((sig, window_slice))
 
@@ -338,7 +349,7 @@ def detect_split_approvals(
                     },
                     "count": len(sorted_items),
                     "total_amount": total_amount,
-                    "threshold": threshold,
+                    "threshold": eff_t,
                     "voucher_ids": [item["voucher_id"] for item in sorted_items],
                     "row_numbers": [item["row_number"] for item in sorted_items],
                 }
@@ -613,15 +624,31 @@ def detect_timing_anomalies(
 def detect_keyword_red_flags(
     clean_records: list[dict[str, Any]],
     keywords: tuple[str, ...] = DEFAULT_RED_FLAG_KEYWORDS,
+    custom_keywords: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """规则 5：摘要/备注敏感词红旗检测。"""
+    """规则 5：摘要/备注异常关键词检测（支持合并内置关键词与企业自定义敏感词库）。"""
     alerts: list[dict[str, Any]] = []
-    valid_keywords = tuple(kw for kw in keywords if kw)
+    builtin_list = [kw for kw in keywords if kw]
+    custom_map: dict[str, dict[str, Any]] = {}
+    for item in custom_keywords or []:
+        kw = str(item.get("keyword") or "").strip()
+        if kw:
+            custom_map[kw] = {
+                "keyword": kw,
+                "risk_level": str(item.get("risk_level") or "中风险"),
+                "note": str(item.get("note") or ""),
+            }
+    all_keywords = list(dict.fromkeys([*builtin_list, *custom_map.keys()]))
 
     for record in clean_records:
         note = str(record.get("note", ""))
-        matched = [kw for kw in valid_keywords if kw in note]
+        matched = [kw for kw in all_keywords if kw in note]
         if matched:
+            matched_custom = [kw for kw in matched if kw in custom_map]
+            has_high = any(
+                (kw in builtin_list) or (custom_map.get(kw, {}).get("risk_level") == "高风险")
+                for kw in matched
+            )
             alerts.append(
                 {
                     "voucher_id": record["voucher_id"],
@@ -633,10 +660,113 @@ def detect_keyword_red_flags(
                     "amount": record["amount"],
                     "note": note,
                     "matched_keywords": matched,
+                    "matched_custom_keywords": matched_custom,
+                    "risk_level": "高风险" if has_high else "中风险",
                 }
             )
 
     alerts.sort(key=lambda a: (a["expense_date"], a["row_number"]))
+    return alerts
+
+
+def filter_whitelisted_records(
+    records: list[dict[str, Any]],
+    whitelisted_normalized_vendors: set[str],
+) -> tuple[list[dict[str, Any]], int]:
+    """按规范化往来单位名过滤长期白名单记录（仅豁免规则排查，不删减明细账与审计总体金额）。"""
+    if not whitelisted_normalized_vendors:
+        return list(records), 0
+    kept: list[dict[str, Any]] = []
+    exempt_count = 0
+    for rec in records:
+        raw_v = str(rec.get("vendor") or "").strip()
+        norm_v = (normalize_vendor_name(raw_v) or raw_v).lower()
+        if norm_v and (norm_v in whitelisted_normalized_vendors or raw_v.lower() in whitelisted_normalized_vendors):
+            exempt_count += 1
+        else:
+            kept.append(rec)
+    return kept, exempt_count
+
+
+def detect_near_threshold_approvals(
+    clean_records: list[dict[str, Any]],
+    default_threshold: Decimal = Decimal("5000"),
+    category_thresholds: dict[str, Decimal] | None = None,
+    lower_ratio: Decimal = Decimal("0.90"),
+    min_count: int = 2,
+    enable_fuzzy_vendor: bool = False,
+) -> list[dict[str, Any]]:
+    """规则 6：卡线规避审批检测（纯 Decimal 精确区间 [0.90*T, T) + 频次防误报门槛）。
+
+    判定逻辑：
+        1. 每条流水优先匹配 category_thresholds[category]，未配置则回退 default_threshold；
+        2. 精确计算区间 [lower_ratio * T, T)，筛选落入紧贴审批线下方区间的单据；
+        3. 按 (department, normalized_vendor) 分组统计频次（无往来单位时退化为 department）；
+        4. 单笔偶发落在该区间不触发告警；同组命中 >= min_count（默认 2 笔）标为“中风险”，
+           命中 >= 3 笔标为“高风险”。
+    """
+    cat_map = {str(k).strip(): v for k, v in (category_thresholds or {}).items() if str(k).strip()}
+    min_hits = max(2, int(min_count))
+
+    dept_vendor_map: dict[str, dict[str, str]] = {}
+    if enable_fuzzy_vendor:
+        vendors_by_dept: dict[str, list[str]] = defaultdict(list)
+        for rec in clean_records:
+            vendors_by_dept[str(rec.get("department") or "")].append(str(rec.get("vendor") or ""))
+        for dept, vlist in vendors_by_dept.items():
+            dept_vendor_map[dept] = cluster_similar_vendors(vlist)
+
+    groups: dict[tuple[str, str, Decimal], list[dict[str, Any]]] = defaultdict(list)
+    for rec in clean_records:
+        cat = str(rec.get("category") or "").strip()
+        eff_t = cat_map.get(cat, default_threshold)
+        if eff_t <= 0:
+            continue
+        lower_bound = (eff_t * lower_ratio).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        amt = rec["amount"]
+        if lower_bound <= amt < eff_t:
+            dept = str(rec.get("department") or "").strip()
+            raw_v = str(rec.get("vendor") or "").strip()
+            if not raw_v:
+                norm_v = ""
+            elif enable_fuzzy_vendor:
+                norm_v = dept_vendor_map.get(dept, {}).get(raw_v, normalize_vendor_name(raw_v) or raw_v)
+            else:
+                norm_v = normalize_vendor_name(raw_v) or raw_v
+            groups[(dept, norm_v, eff_t)].append(rec)
+
+    alerts: list[dict[str, Any]] = []
+    pct_low = int((lower_ratio * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    for (dept, norm_v, eff_t), items in groups.items():
+        if len(items) < min_hits:
+            continue
+        ordered = sorted(items, key=lambda r: (r["expense_date"], r["row_number"]))
+        lower_bound = (eff_t * lower_ratio).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        total_amount = sum((it["amount"] for it in ordered), start=Decimal("0")).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        raw_vendors = list(dict.fromkeys(str(it.get("vendor") or "") for it in ordered if it.get("vendor")))
+        categories_hit = list(dict.fromkeys(str(it.get("category") or "") for it in ordered if it.get("category")))
+        risk_level = "高风险" if len(ordered) >= 3 else "中风险"
+        alerts.append(
+            {
+                "department": dept,
+                "vendor": raw_vendors[0] if raw_vendors else "",
+                "canonical_vendor": norm_v,
+                "vendors_involved": raw_vendors,
+                "categories": categories_hit,
+                "threshold": eff_t,
+                "lower_bound": lower_bound,
+                "ratio_band": f"{pct_low}%–100%",
+                "count": len(ordered),
+                "total_amount": total_amount,
+                "risk_level": risk_level,
+                "voucher_ids": [it["voucher_id"] for it in ordered],
+                "row_numbers": [it["row_number"] for it in ordered],
+            }
+        )
+
+    alerts.sort(key=lambda a: (-a["count"], a["department"], a["canonical_vendor"]))
     return alerts
 
 
@@ -645,6 +775,7 @@ _RULE_BASE_WEIGHTS: dict[str, int] = {
     "keyword_red_flags": 40,
     "split_approvals": 35,
     "split_approvals_window": 35,
+    "near_threshold": 30,
     "amount_outliers": 30,
     "timing_anomalies": 20,
 }

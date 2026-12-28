@@ -1,6 +1,7 @@
-import { Fragment, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, ChevronDown, ChevronRight, Download, Upload } from 'lucide-react';
 import { AmountText } from '../components/AmountText';
+import { PaginationBar } from '../components/PaginationBar';
 import { uploadBankReconciliation } from '../api';
 import type { ReconciliationResponse } from '../types';
 import { groupConsolidatedPayments, yuanToCents } from '../utils/audit';
@@ -28,14 +29,26 @@ export function ReconPage({
   const [loading, setLoading] = useState(false);
   const [showGroups, setShowGroups] = useState(true);
   const [expandedId, setExpandedId] = useState<number | null>(null);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+
+  useEffect(() => {
+    setPage(1);
+    setExpandedId(null);
+  }, [batchId, statusFilter, pageSize]);
 
   const handleUpload = async (file: File) => {
+    const feeNum = Number(feeTolerance.trim());
+    if (!Number.isFinite(feeNum) || feeNum < 0 || feeNum > 50) {
+      onToast('手续费容限必须为 0 到 50 之间的有效数字');
+      return;
+    }
     setLoading(true);
     try {
       const res = await uploadBankReconciliation(batchId, file, {
         dateToleranceDays: toleranceDays,
         enableConsolidatedMatching: consolidated,
-        feeToleranceYuan: feeTolerance,
+        feeToleranceYuan: feeNum.toFixed(2),
         enableFuzzyCounterparty: fuzzyParty,
       });
       onUpdated(res);
@@ -60,6 +73,11 @@ export function ReconPage({
       return it.match_status === statusFilter;
     });
   }, [reconciliation, statusFilter]);
+
+  const pagedItems = useMemo(() => {
+    const start = (page - 1) * pageSize;
+    return filteredItems.slice(start, start + pageSize);
+  }, [filteredItems, page, pageSize]);
 
   const renderStatus = (code: string) => {
     if (code === 'MATCHED') return <span className="text-xs text-[#94A3B8] whitespace-nowrap">已勾稽</span>;
@@ -170,26 +188,34 @@ export function ReconPage({
         </div>
       ) : (
         <>
-          <div className="grid grid-cols-4 gap-4">
-            <div className="lg-card p-5">
+          <div className="grid grid-cols-2 xl:grid-cols-4 gap-4">
+            <div className="lg-card p-4 xl:p-5 min-w-0">
               <div className="text-xs text-[#64748B] mb-2">账面发生总额</div>
-              <AmountText cents={yuanToCents(reconciliation.summary.book_total)} large />
+              <AmountText
+                cents={yuanToCents(reconciliation.summary.book_total)}
+                large
+                className="!text-[20px] xl:!text-[24px] whitespace-nowrap"
+              />
             </div>
-            <div className="lg-card p-5">
+            <div className="lg-card p-4 xl:p-5 min-w-0">
               <div className="text-xs text-[#64748B] mb-2">银行实付总额</div>
-              <AmountText cents={yuanToCents(reconciliation.summary.bank_total)} large />
+              <AmountText
+                cents={yuanToCents(reconciliation.summary.bank_total)}
+                large
+                className="!text-[20px] xl:!text-[24px] whitespace-nowrap"
+              />
             </div>
-            <div className="lg-card p-5">
+            <div className="lg-card p-4 xl:p-5 min-w-0">
               <div className="text-xs text-[#64748B] mb-2">银企勾稽率</div>
-              <div className="text-[28px] leading-none font-bold tabular-nums text-[#0057FF]">
+              <div className="text-[22px] xl:text-[26px] leading-none font-bold tabular-nums text-[#0057FF]">
                 {reconciliation.summary.match_rate.toFixed(1)}
-                <span className="text-base font-normal text-[#94A3B8] ml-0.5">%</span>
+                <span className="text-sm font-normal text-[#94A3B8] ml-0.5">%</span>
               </div>
             </div>
-            <div className="lg-card p-5">
+            <div className="lg-card p-4 xl:p-5 min-w-0">
               <div className="text-xs text-[#64748B] mb-2">核对差异项数</div>
               <div
-                className={`text-[28px] leading-none font-bold tabular-nums ${
+                className={`text-[22px] xl:text-[26px] leading-none font-bold tabular-nums ${
                   reconciliation.summary.mismatch_count +
                     reconciliation.summary.book_only_count +
                     reconciliation.summary.bank_only_count >
@@ -316,7 +342,7 @@ export function ReconPage({
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredItems.map((it) => {
+                  {pagedItems.map((it) => {
                     const isExpanded = expandedId === it.id;
                     return (
                       <Fragment key={it.id}>
@@ -375,6 +401,13 @@ export function ReconPage({
                 </tbody>
               </table>
             </div>
+            <PaginationBar
+              total={filteredItems.length}
+              page={page}
+              pageSize={pageSize}
+              onPageChange={setPage}
+              onPageSizeChange={setPageSize}
+            />
           </div>
         </>
       )}

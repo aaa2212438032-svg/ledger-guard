@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -20,25 +21,40 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.cleaner import clean_rows, load_and_clean_csv, load_and_clean_file, split_clean_and_reversals
+from src.exporter import (
+    build_all_departments_inquiry_zip,
+    build_department_inquiry_xlsx,
+    get_inquiry_departments,
+)
 from src.llm_client import (
     LLMClient,
     LLMConfigError,
     LLMServiceError,
     OpenAICompatibleLLMClient,
+    build_local_llm_client,
+    get_report_capabilities,
 )
-from src.reconciler import parse_bank_statements_csv, parse_bank_statements_file, reconcile_ledger_and_bank
+from src.reconciler import (
+    _clean_bank_raw_rows,
+    parse_bank_statements_csv,
+    parse_bank_statements_file,
+    reconcile_ledger_and_bank,
+)
 from src.report_docx import build_audit_report_docx_bytes
 from src.reporter import generate_batch_report
 from src.rules import (
     detect_amount_outliers,
     detect_duplicate_claims,
     detect_keyword_red_flags,
+    detect_near_threshold_approvals,
     detect_split_approvals,
     detect_timing_anomalies,
+    filter_whitelisted_records,
     pair_and_net_reversals,
 )
 from src.schemas import (
     AlertItem,
+    AlertReviewLogsResponse,
     AlertReviewRequest,
     AlertReviewResponse,
     BatchAlertsResponse,
@@ -48,6 +64,12 @@ from src.schemas import (
     BatchMetadataResponse,
     BatchReportResponse,
     BatchSummaryResponse,
+    CategoryThresholdItem,
+    CategoryThresholdsResponse,
+    CategoryThresholdUpsertRequest,
+    CustomKeywordCreateRequest,
+    CustomKeywordItem,
+    CustomKeywordsResponse,
     DeleteBatchResponse,
     DepartmentSummaryItem,
     DirtyRecordItem,
@@ -56,34 +78,56 @@ from src.schemas import (
     HealthResponse,
     IngestTemplateItem,
     IngestTemplatesResponse,
+    InquiryDepartmentItem,
+    InquiryDepartmentsResponse,
     ReauditBatchRequest,
     ReauditBatchResponse,
     ReconciliationItem,
     ReconciliationResponse,
     ReconciliationSummary,
+    ReportCapabilitiesResponse,
+    ReportModeOption,
     ReportVerification,
     ReversalPairItem,
+    ReviewLogItem,
     SkippedProcedureItem,
     StructuredAuditReport,
     TableReconciliationInfo,
     UnmatchedReversalItem,
     UploadAuditResponse,
+    VendorHistorySummary,
+    VendorWhitelistCreateRequest,
+    VendorWhitelistItem,
+    VendorWhitelistResponse,
 )
 from src.storage import (
+    add_custom_keyword,
+    add_vendor_whitelist,
     batch_exists,
     delete_batch,
+    delete_category_threshold,
+    delete_custom_keyword,
+    delete_vendor_whitelist,
     find_import_template_by_signature,
     get_alert_by_id,
+    get_alert_review_logs,
     get_bank_reconciliation,
     get_batch,
     get_batch_alerts,
     get_batch_expenses,
     get_batch_metadata,
     get_batch_report,
+    get_category_threshold_map,
     get_department_summary,
+    get_vendor_history,
+    get_vendor_history_batch,
+    get_whitelisted_normalized_set,
     init_db,
     list_batches,
+    list_category_thresholds,
+    list_custom_keywords,
     list_import_templates,
+    list_vendor_whitelist,
     replace_batch_alerts,
     save_audit_run,
     save_bank_reconciliation,
@@ -91,6 +135,7 @@ from src.storage import (
     save_batch_report,
     save_import_template,
     update_alert_review,
+    upsert_category_threshold,
     yuan_to_cents,
 )
 from src.universal_ingest import (
@@ -150,6 +195,7 @@ def _adapt_alerts_for_storage(
     outlier_alerts: list[dict[str, Any]],
     timing_alerts: list[dict[str, Any]] | None = None,
     keyword_alerts: list[dict[str, Any]] | None = None,
+    near_threshold_alerts: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """将规则函数输出的结构化告警适配为 storage.save_audit_run 所需格式。"""
     storage_alerts: list[dict[str, Any]] = []
@@ -184,6 +230,21 @@ def _adapt_alerts_for_storage(
             }
         )
 
+    for alert in near_threshold_alerts or []:
+        vouchers = "、".join(alert["voucher_ids"])
+        vendor_part = f" {alert['vendor']}" if alert.get("vendor") else ""
+        storage_alerts.append(
+            {
+                "rule_name": "near_threshold",
+                "summary": (
+                    f"{alert['department']}{vendor_part} 累计 {alert['count']} 笔落入审批线 "
+                    f"{alert['threshold']:.2f} 下方 {alert['ratio_band']} 卡线区间"
+                    f"（{alert['lower_bound']:.2f}–{alert['threshold']:.2f}，{alert['risk_level']}，{vouchers}）"
+                ),
+                "details": alert,
+            }
+        )
+
     for alert in outlier_alerts:
         storage_alerts.append(
             {
@@ -211,18 +272,147 @@ def _adapt_alerts_for_storage(
 
     for alert in keyword_alerts or []:
         kw_text = "、".join(alert["matched_keywords"])
+        custom_hit = alert.get("matched_custom_keywords") or []
+        custom_note = f"（含自定义敏感词：{'、'.join(custom_hit)}）" if custom_hit else ""
         storage_alerts.append(
             {
                 "rule_name": "keyword_red_flags",
                 "summary": (
                     f"{alert['voucher_id']} {alert['department']} 金额 {alert['amount']:.2f} "
-                    f"摘要命中敏感词【{kw_text}】（{alert['note']}）"
+                    f"摘要命中敏感词【{kw_text}】{custom_note}（{alert['note']}）"
                 ),
                 "details": alert,
             }
         )
 
     return storage_alerts
+
+
+def _extract_primary_vendor(details: dict[str, Any]) -> str:
+    if details.get("vendor"):
+        return str(details["vendor"]).strip()
+    fp = details.get("fingerprint")
+    if isinstance(fp, dict) and fp.get("vendor"):
+        return str(fp["vendor"]).strip()
+    grp = details.get("group")
+    if isinstance(grp, dict) and grp.get("vendor"):
+        return str(grp["vendor"]).strip()
+    if isinstance(details.get("vendors_involved"), list) and details["vendors_involved"]:
+        return str(details["vendors_involved"][0]).strip()
+    return ""
+
+
+def _enrich_alerts_with_vendor_history(
+    db_path: Path,
+    batch_id: int,
+    alerts: list[dict[str, Any]],
+) -> list[AlertItem]:
+    vendors = [
+        v for v in (_extract_primary_vendor(al.get("details") or {}) for al in alerts) if v
+    ]
+    history_map = get_vendor_history_batch(db_path, vendors, exclude_batch_id=batch_id)
+    enriched: list[AlertItem] = []
+    for al in alerts:
+        vendor_name = _extract_primary_vendor(al.get("details") or {})
+        vh = (
+            VendorHistorySummary(**history_map[vendor_name.lower()])
+            if vendor_name and vendor_name.lower() in history_map
+            else None
+        )
+        enriched.append(AlertItem(**al, vendor_history=vh))
+    return enriched
+
+
+def _run_audit_rules_pipeline(
+    db_path: Path,
+    records: list[dict[str, Any]],
+    *,
+    split_window_days: int,
+    split_threshold: Decimal,
+    materiality_threshold: Decimal,
+    enable_timing_rules: bool,
+    enable_keyword_rules: bool,
+    enable_fuzzy_vendor: bool,
+    duplicate_date_tolerance: int,
+    outlier_method: str,
+    min_group_size: int,
+    exempt_travel_weekend: bool,
+    enable_near_threshold: bool,
+    near_threshold_min_count: int = 2,
+    has_vendor: bool = True,
+    has_date: bool = True,
+    has_note: bool = True,
+) -> tuple[list[dict[str, Any]], int]:
+    """统一审计规则执行管线：单源读取分科目审批线/白名单/自定义敏感词并产出落库告警与豁免计数。"""
+    cat_thresholds = get_category_threshold_map(db_path)
+    whitelist_set = get_whitelisted_normalized_set(db_path)
+    custom_kws = list_custom_keywords(db_path)
+    rule_records, whitelist_exempt_count = filter_whitelisted_records(records, whitelist_set)
+
+    duplicate_alerts = (
+        detect_duplicate_claims(
+            rule_records,
+            enable_fuzzy_vendor=enable_fuzzy_vendor,
+            date_tolerance_days=duplicate_date_tolerance,
+        )
+        if (has_vendor and has_date)
+        else []
+    )
+    split_alerts = (
+        detect_split_approvals(
+            rule_records,
+            threshold=split_threshold,
+            window_days=split_window_days,
+            enable_fuzzy_vendor=enable_fuzzy_vendor,
+            min_single_ratio=Decimal("0.30") if enable_fuzzy_vendor else Decimal("0"),
+            exclude_exact_duplicates=enable_fuzzy_vendor,
+            category_thresholds=cat_thresholds,
+        )
+        if (has_vendor and has_date)
+        else []
+    )
+    near_threshold_alerts = (
+        detect_near_threshold_approvals(
+            rule_records,
+            default_threshold=split_threshold,
+            category_thresholds=cat_thresholds,
+            min_count=near_threshold_min_count,
+            enable_fuzzy_vendor=enable_fuzzy_vendor,
+        )
+        if enable_near_threshold
+        else []
+    )
+    eff_outlier_method = outlier_method if outlier_method in ("iqr", "log_iqr") else "log_iqr"
+    outlier_alerts = detect_amount_outliers(
+        rule_records,
+        iqr_multiplier=Decimal("2.5") if eff_outlier_method == "log_iqr" else Decimal("1.5"),
+        min_group_size=max(4, min_group_size),
+        materiality_threshold=materiality_threshold,
+        method=eff_outlier_method,
+    )
+    timing_alerts = (
+        detect_timing_anomalies(
+            rule_records,
+            materiality_threshold=materiality_threshold,
+            exempt_travel_weekend=exempt_travel_weekend,
+        )
+        if (enable_timing_rules and has_date)
+        else []
+    )
+    keyword_alerts = (
+        detect_keyword_red_flags(rule_records, custom_keywords=custom_kws)
+        if (enable_keyword_rules and has_note)
+        else []
+    )
+    storage_alerts = _adapt_alerts_for_storage(
+        duplicate_alerts,
+        split_alerts,
+        outlier_alerts,
+        timing_alerts=timing_alerts,
+        keyword_alerts=keyword_alerts,
+        near_threshold_alerts=near_threshold_alerts,
+    )
+    return storage_alerts, whitelist_exempt_count
 
 
 @app.get("/health", response_model=HealthResponse, tags=["系统"])
@@ -249,6 +439,8 @@ async def upload_and_audit_csv(
     allow_reversals: bool = False,
     split_threshold: Decimal = Decimal("5000"),
     exempt_travel_weekend: bool = False,
+    enable_near_threshold: bool = False,
+    near_threshold_min_count: int = 2,
     db_path: Path = Depends(get_db_path),
 ) -> UploadAuditResponse:
     """上传报销流水 CSV/Excel，执行清洗、审计规则排查并原子落库（默认参数 100% 向后兼容）。"""
@@ -335,49 +527,24 @@ async def upload_and_audit_csv(
         unmatched_reversals = []
         stored_clean_records = clean_records
 
-    duplicate_alerts = detect_duplicate_claims(
+    init_db(db_path)
+    storage_alerts, whitelist_exempt_count = _run_audit_rules_pipeline(
+        db_path,
         active_records,
-        enable_fuzzy_vendor=enable_fuzzy_vendor,
-        date_tolerance_days=duplicate_date_tolerance,
-    )
-    split_alerts = detect_split_approvals(
-        active_records,
-        threshold=split_threshold,
-        window_days=split_window_days,
-        enable_fuzzy_vendor=enable_fuzzy_vendor,
-        min_single_ratio=Decimal("0.30") if enable_fuzzy_vendor else Decimal("0"),
-        exclude_exact_duplicates=enable_fuzzy_vendor,
-    )
-    outlier_alerts = detect_amount_outliers(
-        active_records,
-        iqr_multiplier=Decimal("2.5") if outlier_method == "log_iqr" else Decimal("1.5"),
-        min_group_size=min_group_size,
+        split_window_days=split_window_days,
+        split_threshold=split_threshold,
         materiality_threshold=materiality_threshold,
-        method=outlier_method,
-    )
-    timing_alerts = (
-        detect_timing_anomalies(
-            active_records,
-            materiality_threshold=materiality_threshold,
-            exempt_travel_weekend=exempt_travel_weekend,
-        )
-        if enable_timing_rules
-        else []
-    )
-    keyword_alerts = (
-        detect_keyword_red_flags(active_records)
-        if enable_keyword_rules
-        else []
-    )
-    storage_alerts = _adapt_alerts_for_storage(
-        duplicate_alerts,
-        split_alerts,
-        outlier_alerts,
-        timing_alerts=timing_alerts,
-        keyword_alerts=keyword_alerts,
+        enable_timing_rules=enable_timing_rules,
+        enable_keyword_rules=enable_keyword_rules,
+        enable_fuzzy_vendor=enable_fuzzy_vendor,
+        duplicate_date_tolerance=duplicate_date_tolerance,
+        outlier_method=outlier_method,
+        min_group_size=min_group_size,
+        exempt_travel_weekend=exempt_travel_weekend,
+        enable_near_threshold=enable_near_threshold,
+        near_threshold_min_count=near_threshold_min_count,
     )
 
-    init_db(db_path)
     batch_id = save_audit_run(
         db_path=db_path,
         source_file=filename,
@@ -434,6 +601,9 @@ async def upload_and_audit_csv(
             "allow_reversals": allow_reversals,
             "split_threshold": str(split_threshold),
             "exempt_travel_weekend": exempt_travel_weekend,
+            "enable_near_threshold": enable_near_threshold,
+            "near_threshold_min_count": near_threshold_min_count,
+            "whitelist_exempt_count": whitelist_exempt_count,
         },
     )
     saved_alerts = get_batch_alerts(db_path, batch_id)
@@ -480,6 +650,7 @@ async def upload_and_audit_csv(
             )
             for u in unmatched_reversals
         ],
+        whitelist_exempt_count=whitelist_exempt_count,
     )
 
 
@@ -492,7 +663,7 @@ def read_batch_alerts(
     batch_id: int,
     db_path: Path = Depends(get_db_path),
 ) -> BatchAlertsResponse:
-    """按 batch_id 查询该批次全部落库告警。"""
+    """按 batch_id 查询该批次全部落库告警（附带往来单位历史确认为发现计数）。"""
     init_db(db_path)
     if not batch_exists(db_path, batch_id):
         raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
@@ -501,7 +672,7 @@ def read_batch_alerts(
     return BatchAlertsResponse(
         batch_id=batch_id,
         alert_count=len(alerts),
-        alerts=[AlertItem(**alert) for alert in alerts],
+        alerts=_enrich_alerts_with_vendor_history(db_path, batch_id, alerts),
     )
 
 
@@ -520,6 +691,8 @@ def read_batch_summary(
         raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
 
     rows = get_department_summary(db_path, batch_id)
+    meta = get_batch_metadata(db_path, batch_id)
+    exempt_cnt = int((meta.get("audit_params") or {}).get("whitelist_exempt_count", 0))
     return BatchSummaryResponse(
         batch_id=batch_id,
         departments=[
@@ -531,6 +704,7 @@ def read_batch_summary(
             )
             for row in rows
         ],
+        whitelist_exempt_count=exempt_cnt,
     )
 
 
@@ -569,6 +743,23 @@ def read_batch_expenses(
     )
 
 
+@app.get(
+    "/api/v1/reports/capabilities",
+    response_model=ReportCapabilitiesResponse,
+    tags=["风险简报"],
+)
+def read_report_capabilities() -> ReportCapabilitiesResponse:
+    """查询当前后端支持的审计报告生成模式与可用状态（绝不返回 API Key）。"""
+    caps = get_report_capabilities()
+    return ReportCapabilitiesResponse(
+        default_mode=str(caps["default_mode"]),
+        offline_available=bool(caps["offline_available"]),
+        cloud_masked_available=bool(caps["cloud_masked_available"]),
+        local_llm_available=bool(caps["local_llm_available"]),
+        modes=[ReportModeOption(**m) for m in caps["modes"]],
+    )
+
+
 @app.post(
     "/api/v1/batches/{batch_id}/report",
     response_model=BatchReportResponse,
@@ -576,10 +767,17 @@ def read_batch_expenses(
 )
 def create_batch_report(
     batch_id: int,
+    report_mode: str = "auto",
     db_path: Path = Depends(get_db_path),
     llm_client: LLMClient = Depends(get_llm_client),
 ) -> BatchReportResponse:
-    """为指定批次生成可溯源中文 Markdown 风险简报（先查库 404，再调模型）。"""
+    """为指定批次生成内部审计报告（支持 auto / offline / cloud_masked / local_llm 模式及外发三层脱敏）。"""
+    if report_mode not in ("auto", "offline", "cloud_masked", "local_llm"):
+        raise HTTPException(
+            status_code=400,
+            detail="report_mode 仅支持 'auto'、'offline'、'cloud_masked' 或 'local_llm'",
+        )
+
     init_db(db_path)
     batch_info = get_batch(db_path, batch_id)
     if batch_info is None:
@@ -590,14 +788,34 @@ def create_batch_report(
     expenses = get_batch_expenses(db_path, batch_id)
     reconciliation = get_bank_reconciliation(db_path, batch_id)
 
+    effective_mode = report_mode
+    active_client: LLMClient | None = llm_client
+    if report_mode == "offline":
+        effective_mode = "offline"
+        active_client = None
+    elif report_mode == "auto":
+        if isinstance(llm_client, OpenAICompatibleLLMClient) and not llm_client.is_configured():
+            effective_mode = "offline"
+            active_client = None
+        else:
+            effective_mode = "cloud_masked"
+    elif report_mode == "local_llm":
+        if isinstance(llm_client, OpenAICompatibleLLMClient):
+            try:
+                active_client = build_local_llm_client()
+            except LLMConfigError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+        effective_mode = "local_llm"
+
     try:
         report_data = generate_batch_report(
             batch_info=batch_info,
             summary=summary,
             alerts=alerts,
-            llm_client=llm_client,
+            llm_client=active_client,
             expenses=expenses,
             reconciliation=reconciliation,
+            report_mode=effective_mode,
         )
     except LLMConfigError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -622,6 +840,8 @@ def create_batch_report(
             if report_data.get("structured_report") is not None
             else None
         ),
+        report_mode_used=str(report_data.get("report_mode_used", effective_mode)),
+        sanitized_entities_count=int(report_data.get("sanitized_entities_count", 0)),
     )
     save_batch_report(db_path, batch_id, resp_obj.model_dump())
     return resp_obj
@@ -711,36 +931,64 @@ async def reconcile_batch_with_bank(
 
     filename = file.filename or ""
     suffix = Path(filename).suffix.lower()
-    if suffix not in (".csv", ".xlsx"):
-        raise HTTPException(status_code=400, detail="仅支持上传 .csv 或 .xlsx 格式的银行对账单")
+    if suffix not in (".csv", ".tsv", ".xlsx", ".xls"):
+        raise HTTPException(
+            status_code=400,
+            detail="仅支持上传 .csv、.tsv、.xlsx 或 .xls 格式的银行对账单",
+        )
 
     raw_bytes = await file.read()
     if not raw_bytes or not raw_bytes.strip():
         raise HTTPException(status_code=400, detail="上传的银行对账单内容为空")
 
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp_file:
-            tmp_file.write(raw_bytes)
-            tmp_path = Path(tmp_file.name)
-
+    if suffix in (".tsv", ".xls"):
         try:
-            clean_bank_txs, dirty_bank_txs = parse_bank_statements_file(tmp_path)
-        except UnicodeDecodeError as exc:
+            parsed = read_tabular_sheets(raw_bytes, filename=filename)
+            chosen_sheet = next(
+                s for s in parsed["sheets"] if s["name"] == parsed["recommended_sheet"]
+            )
+            rows = chosen_sheet["rows"]
+            h_idx = detect_header_row(rows, file_kind="bank")
+            headers = [str(h or "").strip() for h in rows[h_idx]]
+            sample = rows[h_idx + 1 : h_idx + 11]
+            suggestions = infer_column_mapping(headers, sample, file_kind="bank")
+            flat_map = {k: v["source_col"] for k, v in suggestions.items() if v["source_col"]}
+            extracted = extract_mapped_rows_and_summaries(
+                rows=rows,
+                header_row_index=h_idx,
+                column_mapping=flat_map,
+                file_kind="bank",
+            )
+            clean_bank_txs, dirty_bank_txs = _clean_bank_raw_rows(extracted["raw_records"])
+        except Exception as exc:
             raise HTTPException(
                 status_code=400,
-                detail="银行对账单编码无法识别，请保存为 UTF-8 编码后重试",
+                detail=f"银行对账单（{suffix}）文件无法读取或已损坏，请确认格式有效后重试",
             ) from exc
-        except Exception as exc:
-            if suffix == ".xlsx":
+    else:
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp_file:
+                tmp_file.write(raw_bytes)
+                tmp_path = Path(tmp_file.name)
+
+            try:
+                clean_bank_txs, dirty_bank_txs = parse_bank_statements_file(tmp_path)
+            except UnicodeDecodeError as exc:
                 raise HTTPException(
                     status_code=400,
-                    detail="银行对账单 Excel (.xlsx) 文件无法读取或已损坏，请确认格式有效后重试",
+                    detail="银行对账单编码无法识别，请保存为 UTF-8 编码后重试",
                 ) from exc
-            raise
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+            except Exception as exc:
+                if suffix == ".xlsx":
+                    raise HTTPException(
+                        status_code=400,
+                        detail="银行对账单 Excel (.xlsx) 文件无法读取或已损坏，请确认格式有效后重试",
+                    ) from exc
+                raise
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
     expenses = get_batch_expenses(db_path, batch_id)
     recon_result = reconcile_ledger_and_bank(
@@ -819,7 +1067,17 @@ def review_alert(
 
     if updated is None:
         raise HTTPException(status_code=404, detail=f"未找到告警 alert_id={alert_id}")
-    return AlertReviewResponse(**updated)
+    vendor_name = _extract_primary_vendor(updated.get("details") or {})
+    vh = (
+        VendorHistorySummary(
+            **get_vendor_history(
+                db_path, vendor_name, exclude_batch_id=int(updated["batch_id"])
+            )
+        )
+        if vendor_name
+        else None
+    )
+    return AlertReviewResponse(**updated, vendor_history=vh)
 
 
 @app.get(
@@ -1013,6 +1271,8 @@ async def ingest_commit(
     duplicate_date_tolerance: int = Form(1),
     outlier_method: str = Form("log_iqr"),
     min_group_size: int = Form(10),
+    enable_near_threshold: bool = Form(True),
+    near_threshold_min_count: int = Form(2),
     db_path: Path = Depends(get_db_path),
 ) -> UploadAuditResponse:
     """按确认的 Sheet、表头行与字段映射执行万能导入、降级审计与模板保存。"""
@@ -1079,55 +1339,24 @@ async def ingest_commit(
     has_date = bool(column_mapping.get("expense_date"))
     has_note = bool(column_mapping.get("note"))
 
-    duplicate_alerts = (
-        detect_duplicate_claims(
-            active_records,
-            enable_fuzzy_vendor=enable_fuzzy_vendor,
-            date_tolerance_days=duplicate_date_tolerance,
-        )
-        if (has_vendor and has_date)
-        else []
-    )
-    split_alerts = (
-        detect_split_approvals(
-            active_records,
-            threshold=split_threshold,
-            window_days=split_window_days,
-            enable_fuzzy_vendor=enable_fuzzy_vendor,
-            min_single_ratio=Decimal("0.30") if enable_fuzzy_vendor else Decimal("0"),
-            exclude_exact_duplicates=enable_fuzzy_vendor,
-        )
-        if (has_vendor and has_date)
-        else []
-    )
-    outlier_alerts = detect_amount_outliers(
+    storage_alerts, whitelist_exempt_count = _run_audit_rules_pipeline(
+        db_path,
         active_records,
-        iqr_multiplier=Decimal("2.5") if outlier_method == "log_iqr" else Decimal("1.5"),
-        min_group_size=min_group_size,
+        split_window_days=split_window_days,
+        split_threshold=split_threshold,
         materiality_threshold=materiality_threshold,
-        method=outlier_method if outlier_method in ("iqr", "log_iqr") else "log_iqr",
-    )
-    timing_alerts = (
-        detect_timing_anomalies(
-            active_records,
-            materiality_threshold=materiality_threshold,
-            exempt_travel_weekend=exempt_travel_weekend,
-        )
-        if (enable_timing_rules and has_date)
-        else []
-    )
-    keyword_alerts = (
-        detect_keyword_red_flags(active_records)
-        if (enable_keyword_rules and has_note)
-        else []
-    )
-
-    storage_alerts = _adapt_alerts_for_storage(
-        duplicate_alerts,
-        split_alerts,
-        outlier_alerts,
-        timing_alerts=timing_alerts,
-        keyword_alerts=keyword_alerts,
+        enable_timing_rules=enable_timing_rules,
+        enable_keyword_rules=enable_keyword_rules,
+        enable_fuzzy_vendor=enable_fuzzy_vendor,
+        duplicate_date_tolerance=duplicate_date_tolerance,
+        outlier_method=outlier_method,
+        min_group_size=min_group_size,
+        exempt_travel_weekend=exempt_travel_weekend,
+        enable_near_threshold=enable_near_threshold,
+        near_threshold_min_count=near_threshold_min_count,
+        has_vendor=has_vendor,
+        has_date=has_date,
+        has_note=has_note,
     )
     batch_id = save_audit_run(
         db_path=db_path,
@@ -1186,6 +1415,9 @@ async def ingest_commit(
             "allow_reversals": allow_reversals,
             "split_threshold": str(split_threshold),
             "exempt_travel_weekend": exempt_travel_weekend,
+            "enable_near_threshold": enable_near_threshold,
+            "near_threshold_min_count": near_threshold_min_count,
+            "whitelist_exempt_count": whitelist_exempt_count,
         },
     )
     saved_alerts = get_batch_alerts(db_path, batch_id)
@@ -1237,6 +1469,7 @@ async def ingest_commit(
             SkippedProcedureItem(**sp) for sp in extracted["skipped_procedures"]
         ],
         table_reconciliation=TableReconciliationInfo(**extracted["table_reconciliation"]),
+        whitelist_exempt_count=whitelist_exempt_count,
     )
 
 
@@ -1264,12 +1497,13 @@ def read_batch_metadata(
     batch_id: int,
     db_path: Path = Depends(get_db_path),
 ) -> BatchMetadataResponse:
-    """读取批次持久化元数据（剔除记录、红字冲销、跳过程序、审计参数）。"""
+    """读取批次持久化元数据（剔除记录、红字冲销、跳过程序、审计参数与白名单豁免数）。"""
     init_db(db_path)
     if not batch_exists(db_path, batch_id):
         raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
     meta = get_batch_metadata(db_path, batch_id)
-    return BatchMetadataResponse(**meta)
+    exempt_cnt = int((meta.get("audit_params") or {}).get("whitelist_exempt_count", 0))
+    return BatchMetadataResponse(**meta, whitelist_exempt_count=exempt_cnt)
 
 
 @app.get(
@@ -1338,46 +1572,21 @@ def reaudit_existing_batch(
         raise HTTPException(status_code=400, detail="outlier_method 仅支持 'iqr' 或 'log_iqr'")
 
     active_records = get_batch_expenses(db_path, batch_id)
-    duplicate_alerts = detect_duplicate_claims(
+    storage_alerts, whitelist_exempt_count = _run_audit_rules_pipeline(
+        db_path,
         active_records,
-        enable_fuzzy_vendor=payload.enable_fuzzy_vendor,
-        date_tolerance_days=payload.duplicate_date_tolerance,
-    )
-    split_alerts = detect_split_approvals(
-        active_records,
-        threshold=split_threshold,
-        window_days=payload.split_window_days,
-        enable_fuzzy_vendor=payload.enable_fuzzy_vendor,
-        min_single_ratio=Decimal("0.30") if payload.enable_fuzzy_vendor else Decimal("0"),
-        exclude_exact_duplicates=payload.enable_fuzzy_vendor,
-    )
-    outlier_alerts = detect_amount_outliers(
-        active_records,
-        iqr_multiplier=Decimal("2.5") if payload.outlier_method == "log_iqr" else Decimal("1.5"),
-        min_group_size=max(4, payload.min_group_size),
+        split_window_days=payload.split_window_days,
+        split_threshold=split_threshold,
         materiality_threshold=materiality_threshold,
-        method=payload.outlier_method,
-    )
-    timing_alerts = (
-        detect_timing_anomalies(
-            active_records,
-            materiality_threshold=materiality_threshold,
-            exempt_travel_weekend=payload.exempt_travel_weekend,
-        )
-        if payload.enable_timing_rules
-        else []
-    )
-    keyword_alerts = (
-        detect_keyword_red_flags(active_records)
-        if payload.enable_keyword_rules
-        else []
-    )
-    storage_alerts = _adapt_alerts_for_storage(
-        duplicate_alerts,
-        split_alerts,
-        outlier_alerts,
-        timing_alerts=timing_alerts,
-        keyword_alerts=keyword_alerts,
+        enable_timing_rules=payload.enable_timing_rules,
+        enable_keyword_rules=payload.enable_keyword_rules,
+        enable_fuzzy_vendor=payload.enable_fuzzy_vendor,
+        duplicate_date_tolerance=payload.duplicate_date_tolerance,
+        outlier_method=payload.outlier_method,
+        min_group_size=max(4, payload.min_group_size),
+        exempt_travel_weekend=payload.exempt_travel_weekend,
+        enable_near_threshold=payload.enable_near_threshold,
+        near_threshold_min_count=payload.near_threshold_min_count,
     )
     saved_alerts = replace_batch_alerts(db_path, batch_id, storage_alerts)
     params_dict = {
@@ -1391,14 +1600,357 @@ def reaudit_existing_batch(
         "min_group_size": max(4, payload.min_group_size),
         "split_threshold": str(split_threshold),
         "exempt_travel_weekend": payload.exempt_travel_weekend,
+        "enable_near_threshold": payload.enable_near_threshold,
+        "near_threshold_min_count": payload.near_threshold_min_count,
+        "whitelist_exempt_count": whitelist_exempt_count,
     }
     save_batch_metadata(db_path, batch_id, audit_params=params_dict)
     return ReauditBatchResponse(
         batch_id=batch_id,
         alert_count=len(saved_alerts),
-        alerts=[AlertItem(**a) for a in saved_alerts],
+        alerts=_enrich_alerts_with_vendor_history(db_path, batch_id, saved_alerts),
         audit_params=params_dict,
+        whitelist_exempt_count=whitelist_exempt_count,
     )
+
+
+@app.post(
+    "/api/v1/batches/{batch_id}/rerun-rules",
+    response_model=ReauditBatchResponse,
+    tags=["规则配置"],
+)
+def rerun_batch_rules(
+    batch_id: int,
+    payload: ReauditBatchRequest | None = Body(default=None),
+    db_path: Path = Depends(get_db_path),
+) -> ReauditBatchResponse:
+    """调整分科目审批线/白名单/自定义敏感词后，基于原表重算当前批次疑点（无需重新上传文件）。"""
+    init_db(db_path)
+    if not batch_exists(db_path, batch_id):
+        raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
+
+    if payload is None:
+        meta = get_batch_metadata(db_path, batch_id)
+        p = meta.get("audit_params") or {}
+        payload = ReauditBatchRequest(
+            split_window_days=int(p.get("split_window_days", 3)),
+            materiality_threshold=str(p.get("materiality_threshold", "500")),
+            enable_timing_rules=bool(p.get("enable_timing_rules", True)),
+            enable_keyword_rules=bool(p.get("enable_keyword_rules", True)),
+            enable_fuzzy_vendor=bool(p.get("enable_fuzzy_vendor", True)),
+            duplicate_date_tolerance=int(p.get("duplicate_date_tolerance", 1)),
+            outlier_method=str(p.get("outlier_method", "log_iqr")),
+            min_group_size=max(4, int(p.get("min_group_size", 5))),
+            split_threshold=str(p.get("split_threshold", "5000")),
+            exempt_travel_weekend=bool(p.get("exempt_travel_weekend", False)),
+            enable_near_threshold=bool(p.get("enable_near_threshold", True)),
+            near_threshold_min_count=int(p.get("near_threshold_min_count", 2)),
+        )
+    return reaudit_existing_batch(batch_id=batch_id, payload=payload, db_path=db_path)
+
+
+# ==============================================================================
+# v4.3 企业规则配置 CRUD（分科目审批线 / 长期白名单 / 自定义敏感词）
+# ==============================================================================
+
+
+@app.get(
+    "/api/v1/rules/category-thresholds",
+    response_model=CategoryThresholdsResponse,
+    tags=["规则配置"],
+)
+def read_category_thresholds(
+    db_path: Path = Depends(get_db_path),
+) -> CategoryThresholdsResponse:
+    init_db(db_path)
+    rows = list_category_thresholds(db_path)
+    return CategoryThresholdsResponse(
+        items=[
+            CategoryThresholdItem(
+                category=r["category"],
+                threshold_cents=r["threshold_cents"],
+                threshold=f"{r['threshold']:.2f}",
+                updated_at=r["updated_at"],
+            )
+            for r in rows
+        ]
+    )
+
+
+@app.put(
+    "/api/v1/rules/category-thresholds",
+    response_model=CategoryThresholdItem,
+    tags=["规则配置"],
+)
+def save_category_threshold(
+    payload: CategoryThresholdUpsertRequest,
+    db_path: Path = Depends(get_db_path),
+) -> CategoryThresholdItem:
+    init_db(db_path)
+    try:
+        dec_val = Decimal(str(payload.threshold).strip())
+        saved = upsert_category_threshold(db_path, payload.category, dec_val)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return CategoryThresholdItem(
+        category=saved["category"],
+        threshold_cents=saved["threshold_cents"],
+        threshold=f"{saved['threshold']:.2f}",
+        updated_at=saved["updated_at"],
+    )
+
+
+@app.delete(
+    "/api/v1/rules/category-thresholds/{category}",
+    tags=["规则配置"],
+)
+def remove_category_threshold_by_path(
+    category: str,
+    db_path: Path = Depends(get_db_path),
+) -> dict[str, Any]:
+    init_db(db_path)
+    ok = delete_category_threshold(db_path, category)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"未找到费用类别阈值：{category}")
+    return {"deleted": True, "category": category}
+
+
+@app.delete(
+    "/api/v1/rules/category-thresholds",
+    tags=["规则配置"],
+)
+def remove_category_threshold_by_query(
+    category: str,
+    db_path: Path = Depends(get_db_path),
+) -> dict[str, Any]:
+    return remove_category_threshold_by_path(category=category, db_path=db_path)
+
+
+@app.get(
+    "/api/v1/rules/whitelist",
+    response_model=VendorWhitelistResponse,
+    tags=["规则配置"],
+)
+def read_vendor_whitelist(
+    db_path: Path = Depends(get_db_path),
+) -> VendorWhitelistResponse:
+    init_db(db_path)
+    rows = list_vendor_whitelist(db_path)
+    return VendorWhitelistResponse(items=[VendorWhitelistItem(**r) for r in rows])
+
+
+@app.post(
+    "/api/v1/rules/whitelist",
+    response_model=VendorWhitelistItem,
+    tags=["规则配置"],
+)
+def create_vendor_whitelist(
+    payload: VendorWhitelistCreateRequest,
+    db_path: Path = Depends(get_db_path),
+) -> VendorWhitelistItem:
+    init_db(db_path)
+    try:
+        saved = add_vendor_whitelist(
+            db_path,
+            vendor_name=payload.vendor_name,
+            reason=payload.reason,
+            added_by=payload.added_by,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return VendorWhitelistItem(**saved)
+
+
+@app.delete(
+    "/api/v1/rules/whitelist/{entry_id}",
+    tags=["规则配置"],
+)
+def remove_vendor_whitelist(
+    entry_id: int,
+    db_path: Path = Depends(get_db_path),
+) -> dict[str, Any]:
+    init_db(db_path)
+    ok = delete_vendor_whitelist(db_path, entry_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"未找到白名单记录 id={entry_id}")
+    return {"deleted": True, "id": entry_id}
+
+
+@app.get(
+    "/api/v1/rules/keywords",
+    response_model=CustomKeywordsResponse,
+    tags=["规则配置"],
+)
+def read_custom_keywords(
+    db_path: Path = Depends(get_db_path),
+) -> CustomKeywordsResponse:
+    init_db(db_path)
+    rows = list_custom_keywords(db_path)
+    return CustomKeywordsResponse(items=[CustomKeywordItem(**r) for r in rows])
+
+
+@app.post(
+    "/api/v1/rules/keywords",
+    response_model=CustomKeywordItem,
+    tags=["规则配置"],
+)
+def create_custom_keyword(
+    payload: CustomKeywordCreateRequest,
+    db_path: Path = Depends(get_db_path),
+) -> CustomKeywordItem:
+    init_db(db_path)
+    try:
+        saved = add_custom_keyword(
+            db_path,
+            keyword=payload.keyword,
+            risk_level=payload.risk_level,
+            note=payload.note,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return CustomKeywordItem(**saved)
+
+
+@app.delete(
+    "/api/v1/rules/keywords/{keyword_id}",
+    tags=["规则配置"],
+)
+def remove_custom_keyword(
+    keyword_id: int,
+    db_path: Path = Depends(get_db_path),
+) -> dict[str, Any]:
+    init_db(db_path)
+    ok = delete_custom_keyword(db_path, keyword_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"未找到自定义敏感词 id={keyword_id}")
+    return {"deleted": True, "id": keyword_id}
+
+
+# ==============================================================================
+# v4.3 按部门严格隔离导出《审计问询单》
+# ==============================================================================
+
+
+@app.get(
+    "/api/v1/batches/{batch_id}/inquiries/departments",
+    response_model=InquiryDepartmentsResponse,
+    tags=["审计问询单"],
+)
+def read_inquiry_departments(
+    batch_id: int,
+    include_excluded: bool = False,
+    db_path: Path = Depends(get_db_path),
+) -> InquiryDepartmentsResponse:
+    init_db(db_path)
+    if not batch_exists(db_path, batch_id):
+        raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
+    alerts = get_batch_alerts(db_path, batch_id)
+    expenses = get_batch_expenses(db_path, batch_id)
+    depts = get_inquiry_departments(alerts, expenses, include_excluded=include_excluded)
+    return InquiryDepartmentsResponse(
+        batch_id=batch_id,
+        departments=[InquiryDepartmentItem(**d) for d in depts],
+    )
+
+
+@app.get(
+    "/api/v1/batches/{batch_id}/inquiries/export",
+    tags=["审计问询单"],
+)
+def export_department_inquiries(
+    batch_id: int,
+    department: str | None = None,
+    include_excluded: bool = False,
+    db_path: Path = Depends(get_db_path),
+) -> Response:
+    """按部门严格隔离导出《审计问询单》：单部门返回 .xlsx，全部门/未指定返回分部门 .zip 打包。"""
+    init_db(db_path)
+    batch_info = get_batch(db_path, batch_id)
+    if batch_info is None:
+        raise HTTPException(status_code=404, detail=f"未找到批次 batch_id={batch_id}")
+
+    alerts = get_batch_alerts(db_path, batch_id)
+    expenses = get_batch_expenses(db_path, batch_id)
+    target_dept = (department or "").strip()
+
+    if target_dept and target_dept.upper() != "ALL":
+        xlsx_bytes = build_department_inquiry_xlsx(
+            batch_info=batch_info,
+            department=target_dept,
+            alerts=alerts,
+            expenses=expenses,
+            include_excluded=include_excluded,
+        )
+        utf8_name = quote(f"审计问询单_批次{batch_id}_{target_dept}.xlsx")
+        return Response(
+            content=xlsx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="audit_inquiry_batch_{batch_id}.xlsx"; '
+                    f"filename*=UTF-8''{utf8_name}"
+                )
+            },
+        )
+
+    zip_bytes = build_all_departments_inquiry_zip(
+        batch_info=batch_info,
+        alerts=alerts,
+        expenses=expenses,
+        include_excluded=include_excluded,
+    )
+    utf8_name = quote(f"审计问询单_批次{batch_id}_分部门打包.zip")
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="audit_inquiries_batch_{batch_id}.zip"; '
+                f"filename*=UTF-8''{utf8_name}"
+            )
+        },
+    )
+
+
+# ==============================================================================
+# v4.3 只追加复核留痕查询 & 往来单位跨批次历史风险计数
+# ==============================================================================
+
+
+@app.get(
+    "/api/v1/alerts/{alert_id}/logs",
+    response_model=AlertReviewLogsResponse,
+    tags=["复核留痕"],
+)
+def read_alert_review_logs(
+    alert_id: int,
+    db_path: Path = Depends(get_db_path),
+) -> AlertReviewLogsResponse:
+    """只读查询指定疑点的不可变复核轨迹。"""
+    init_db(db_path)
+    if get_alert_by_id(db_path, alert_id) is None:
+        raise HTTPException(status_code=404, detail=f"未找到告警 alert_id={alert_id}")
+    logs = get_alert_review_logs(db_path, alert_id)
+    return AlertReviewLogsResponse(
+        alert_id=alert_id,
+        logs=[ReviewLogItem(**r) for r in logs],
+    )
+
+
+@app.get(
+    "/api/v1/vendors/history",
+    response_model=VendorHistorySummary,
+    tags=["持续审计"],
+)
+def read_vendor_history(
+    vendor_name: str,
+    exclude_batch_id: int | None = None,
+    db_path: Path = Depends(get_db_path),
+) -> VendorHistorySummary:
+    """按规范化往来单位名查询非当前历史批次中被“确认为发现”的次数与批次数。"""
+    init_db(db_path)
+    hist = get_vendor_history(db_path, vendor_name=vendor_name, exclude_batch_id=exclude_batch_id)
+    return VendorHistorySummary(**hist)
 
 
 # 单端口合体托管：若已构建 web/dist，直接由 FastAPI 托管现代 React 工作台

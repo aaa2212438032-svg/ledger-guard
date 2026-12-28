@@ -29,6 +29,7 @@ export function OverviewPage({
   queue,
   dirtyCount,
   reversalPairCount,
+  whitelistExemptCount = 0,
   skippedProcedures,
   onSelectVoucher,
   onJumpToRule,
@@ -38,6 +39,7 @@ export function OverviewPage({
   queue: VoucherQueueItem[];
   dirtyCount: number;
   reversalPairCount: number;
+  whitelistExemptCount?: number;
   skippedProcedures: SkippedProcedureItem[];
   onSelectVoucher: (voucherId: string) => void;
   onJumpToRule: (ruleName: string) => void;
@@ -54,19 +56,36 @@ export function OverviewPage({
   const pendingCount = alerts.filter((a) => a.review_status === 'PENDING').length;
   const reviewedCount = alerts.length - pendingCount;
 
-  // 按日期构建双曲线面积图（正常支出 vs 例外金额）
+  // 按日期构建双曲线面积图；超过 60 个日期点时自动按月聚合，避免锯齿过密
   const trendData = useMemo(() => {
     const flaggedSet = new Set(queue.map((q) => q.voucher_id));
-    const map = new Map<string, { date: string; normal: number; risk: number }>();
+    const dayMap = new Map<string, { date: string; normal: number; risk: number }>();
     for (const e of expenses) {
       const dt = e.expense_date || '未知';
-      const cur = map.get(dt) || { date: dt, normal: 0, risk: 0 };
+      const cur = dayMap.get(dt) || { date: dt, normal: 0, risk: 0 };
       const yuan = (e.amount_cents ?? yuanToCents(e.amount)) / 100;
       if (flaggedSet.has(e.voucher_id)) cur.risk += yuan;
       else cur.normal += yuan;
-      map.set(dt, cur);
+      dayMap.set(dt, cur);
     }
-    return Array.from(map.values())
+    if (dayMap.size > 60) {
+      const monthMap = new Map<string, { date: string; normal: number; risk: number }>();
+      for (const d of dayMap.values()) {
+        const ym = d.date.length >= 7 ? d.date.slice(0, 7) : d.date;
+        const cur = monthMap.get(ym) || { date: ym, normal: 0, risk: 0 };
+        cur.normal += d.normal;
+        cur.risk += d.risk;
+        monthMap.set(ym, cur);
+      }
+      return Array.from(monthMap.values())
+        .sort((a, b) => a.date.localeCompare(b.date))
+        .map((d) => ({
+          date: d.date,
+          normal: Number(d.normal.toFixed(2)),
+          risk: Number(d.risk.toFixed(2)),
+        }));
+    }
+    return Array.from(dayMap.values())
       .sort((a, b) => a.date.localeCompare(b.date))
       .map((d) => ({
         date: d.date.slice(5),
@@ -113,76 +132,77 @@ export function OverviewPage({
         </div>
       )}
 
-      {/* 顶部 4 张轻盈 KPI 卡片 */}
-      <div className="grid grid-cols-4 gap-4">
-        <div className="lg-card p-4 xl:p-5 flex items-start justify-between gap-2 min-w-0">
-          <div className="min-w-0">
-            <div className="text-xs font-medium text-[#64748B] mb-2">审计总体金额</div>
-            <AmountText
-              cents={totalCents}
-              large
-              className="!text-[20px] xl:!text-[25px] whitespace-nowrap"
-            />
-            <div className="text-[11px] text-[#94A3B8] mt-1.5 tabular-nums">
-              {expenses.length} 笔有效样本
-            </div>
+      {/* 顶部 4 张轻盈 KPI 卡片（图标与标题同行，杜绝大额千万级数字与图标重叠） */}
+      <div className="grid grid-cols-2 xl:grid-cols-4 gap-4">
+        <div className="lg-card p-4 xl:p-5 min-w-0 flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2 mb-2.5">
+            <span className="text-xs font-medium text-[#64748B]">审计总体金额</span>
+            <span className="w-8 h-8 rounded-xl bg-[#EBF2FF] text-[#0057FF] flex items-center justify-center shrink-0">
+              <CheckCircle2 className="w-4 h-4" />
+            </span>
           </div>
-          <div className="w-8 h-8 xl:w-10 xl:h-10 rounded-xl bg-[#EBF2FF] text-[#0057FF] flex items-center justify-center shrink-0">
-            <CheckCircle2 className="w-4 h-4 xl:w-5 xl:h-5" />
-          </div>
-        </div>
-
-        <div className="lg-card p-4 xl:p-5 flex items-start justify-between gap-2 min-w-0">
-          <div className="min-w-0">
-            <div className="text-xs font-medium text-[#64748B] mb-2">例外事项金额</div>
-            <AmountText
-              cents={riskCents}
-              large
-              tone={riskCents > 0 ? 'danger' : 'default'}
-              className="!text-[20px] xl:!text-[25px] whitespace-nowrap"
-            />
-            <div className="text-[11px] text-[#94A3B8] mt-1.5 tabular-nums">
-              占总体 {riskRatio}%
-            </div>
-          </div>
-          <div className="w-8 h-8 xl:w-10 xl:h-10 rounded-xl bg-[#FEF2F2] text-[#EF4444] flex items-center justify-center shrink-0">
-            <ShieldAlert className="w-4 h-4 xl:w-5 xl:h-5" />
+          <AmountText
+            cents={totalCents}
+            large
+            className="block whitespace-nowrap"
+          />
+          <div className="text-[11px] text-[#94A3B8] mt-1.5 tabular-nums">
+            {expenses.length.toLocaleString('zh-CN')} 笔有效样本
           </div>
         </div>
 
-        <div className="lg-card p-4 xl:p-5 flex items-start justify-between gap-2 min-w-0">
-          <div className="min-w-0">
-            <div className="text-xs font-medium text-[#64748B] mb-2">待复核疑点</div>
-            <div
-              className={`text-[22px] xl:text-[26px] leading-none font-bold tabular-nums ${
-                pendingCount > 0 ? 'text-[#D97706]' : 'text-[#0F172A]'
-              }`}
-            >
-              {pendingCount}
-              <span className="text-sm font-normal text-[#94A3B8] ml-1">项</span>
-            </div>
-            <div className="text-[11px] text-[#94A3B8] mt-1.5 tabular-nums">
-              已复核 {reviewedCount} / {alerts.length}
-            </div>
+        <div className="lg-card p-4 xl:p-5 min-w-0 flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2 mb-2.5">
+            <span className="text-xs font-medium text-[#64748B]">例外事项金额</span>
+            <span className="w-8 h-8 rounded-xl bg-[#FEF2F2] text-[#EF4444] flex items-center justify-center shrink-0">
+              <ShieldAlert className="w-4 h-4" />
+            </span>
           </div>
-          <div className="w-8 h-8 xl:w-10 xl:h-10 rounded-xl bg-[#FFFBEB] text-[#F59E0B] flex items-center justify-center shrink-0">
-            <ClipboardCheck className="w-4 h-4 xl:w-5 xl:h-5" />
+          <AmountText
+            cents={riskCents}
+            large
+            tone={riskCents > 0 ? 'danger' : 'default'}
+            className="block whitespace-nowrap"
+          />
+          <div className="text-[11px] text-[#94A3B8] mt-1.5 tabular-nums">
+            占总体 {riskRatio}%
           </div>
         </div>
 
-        <div className="lg-card p-4 xl:p-5 flex items-start justify-between gap-2 min-w-0">
-          <div className="min-w-0">
-            <div className="text-xs font-medium text-[#64748B] mb-2">完整性剔除</div>
-            <div className="text-[22px] xl:text-[26px] leading-none font-bold tabular-nums text-[#0F172A]">
-              {dirtyCount}
-              <span className="text-sm font-normal text-[#94A3B8] ml-1">条</span>
-            </div>
-            <div className="text-[11px] text-[#94A3B8] mt-1.5 tabular-nums">
-              {reversalPairCount > 0 ? `含 ${reversalPairCount} 组红字对冲` : '数据校验完成'}
-            </div>
+        <div className="lg-card p-4 xl:p-5 min-w-0 flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2 mb-2.5">
+            <span className="text-xs font-medium text-[#64748B]">待复核疑点</span>
+            <span className="w-8 h-8 rounded-xl bg-[#FFFBEB] text-[#F59E0B] flex items-center justify-center shrink-0">
+              <ClipboardCheck className="w-4 h-4" />
+            </span>
           </div>
-          <div className="w-8 h-8 xl:w-10 xl:h-10 rounded-xl bg-[#F1F5F9] text-[#64748B] flex items-center justify-center shrink-0">
-            <AlertTriangle className="w-4 h-4 xl:w-5 xl:h-5" />
+          <div
+            className={`text-[24px] leading-none font-bold tabular-nums ${
+              pendingCount > 0 ? 'text-[#D97706]' : 'text-[#0F172A]'
+            }`}
+          >
+            {pendingCount}
+            <span className="text-sm font-normal text-[#94A3B8] ml-1">项</span>
+          </div>
+          <div className="text-[11px] text-[#94A3B8] mt-1.5 tabular-nums">
+            已复核 {reviewedCount} / {alerts.length}
+            {whitelistExemptCount > 0 ? ` · 白名单豁免 ${whitelistExemptCount} 笔` : ''}
+          </div>
+        </div>
+
+        <div className="lg-card p-4 xl:p-5 min-w-0 flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2 mb-2.5">
+            <span className="text-xs font-medium text-[#64748B]">完整性剔除</span>
+            <span className="w-8 h-8 rounded-xl bg-[#F1F5F9] text-[#64748B] flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-4 h-4" />
+            </span>
+          </div>
+          <div className="text-[24px] leading-none font-bold tabular-nums text-[#0F172A]">
+            {dirtyCount}
+            <span className="text-sm font-normal text-[#94A3B8] ml-1">条</span>
+          </div>
+          <div className="text-[11px] text-[#94A3B8] mt-1.5 tabular-nums">
+            {reversalPairCount > 0 ? `含 ${reversalPairCount} 组红字对冲` : '数据校验完成'}
           </div>
         </div>
       </div>
@@ -219,7 +239,8 @@ export function OverviewPage({
                 <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#EDF2F7" />
                 <XAxis
                   dataKey="date"
-                  tick={{ fill: '#94A3B8', fontSize: 11 }}
+                  interval={trendData.length <= 12 ? 0 : 'preserveStartEnd'}
+                  tick={{ fill: '#94A3B8', fontSize: 10.5 }}
                   axisLine={{ stroke: '#E5EBF5' }}
                   tickLine={false}
                 />
@@ -354,15 +375,15 @@ export function OverviewPage({
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
-                      <span className="font-mono text-xs font-semibold text-[#0F172A] tabular-nums">
+                      <span className="font-mono text-xs font-semibold text-[#0F172A] tabular-nums whitespace-nowrap shrink-0">
                         {item.voucher_id}
                       </span>
                       {item.risk_level === 'HIGH' ? (
-                        <span className="px-1.5 py-0.5 text-[11px] font-medium rounded-md bg-[#FEF2F2] text-[#DC2626]">
+                        <span className="px-1.5 py-0.5 text-[11px] font-medium rounded-md bg-[#FEF2F2] text-[#DC2626] whitespace-nowrap shrink-0">
                           高风险
                         </span>
                       ) : (
-                        <span className="px-1.5 py-0.5 text-[11px] font-medium rounded-md bg-[#FFFBEB] text-[#D97706]">
+                        <span className="px-1.5 py-0.5 text-[11px] font-medium rounded-md bg-[#FFFBEB] text-[#D97706] whitespace-nowrap shrink-0">
                           中风险
                         </span>
                       )}

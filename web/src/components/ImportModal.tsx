@@ -288,14 +288,15 @@ export function ImportModal({
                         <input
                           type="number"
                           min={1}
-                          max={7}
+                          max={30}
                           value={auditParams.splitWindowDays}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const raw = e.target.value;
                             setAuditParams((p) => ({
                               ...p,
-                              splitWindowDays: Math.max(1, Math.min(7, Number(e.target.value) || 3)),
-                            }))
-                          }
+                              splitWindowDays: raw === '' ? 1 : Math.max(1, Math.min(30, Number(raw))),
+                            }));
+                          }}
                           className="mt-1 w-full h-8 px-2.5 border border-[#DBE3F0] rounded-lg bg-white tabular-nums"
                         />
                       </label>

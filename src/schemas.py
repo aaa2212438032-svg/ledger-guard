@@ -27,6 +27,16 @@ class DirtyRecordItem(BaseModel):
     reasons: list[str]
 
 
+class VendorHistorySummary(BaseModel):
+    """往来单位跨历史批次“确认为发现”统计。"""
+
+    vendor_name: str
+    normalized_vendor: str = ""
+    prior_confirmed_count: int = 0
+    prior_batch_count: int = 0
+    latest_batch_id: int | None = None
+
+
 class AlertItem(BaseModel):
     """落库后的单条审计告警明细（含人工复核留痕字段）。"""
 
@@ -40,6 +50,7 @@ class AlertItem(BaseModel):
     reviewer: str = ""
     review_comment: str = ""
     reviewed_at: str = ""
+    vendor_history: VendorHistorySummary | None = None
 
 
 class AlertReviewRequest(BaseModel):
@@ -112,6 +123,7 @@ class UploadAuditResponse(BaseModel):
     active_procedures: list[str] = Field(default_factory=list)
     skipped_procedures: list[SkippedProcedureItem] = Field(default_factory=list)
     table_reconciliation: TableReconciliationInfo | None = None
+    whitelist_exempt_count: int = 0
 
 
 class IngestTemplateItem(BaseModel):
@@ -173,6 +185,7 @@ class BatchSummaryResponse(BaseModel):
 
     batch_id: int
     departments: list[DepartmentSummaryItem]
+    whitelist_exempt_count: int = 0
 
 
 class EvidenceRef(BaseModel):
@@ -258,6 +271,8 @@ class BatchReportResponse(BaseModel):
     generated_at: str
     verification: ReportVerification | None = None
     structured_report: StructuredAuditReport | None = None
+    report_mode_used: str = "cloud_masked"
+    sanitized_entities_count: int = 0
 
 
 class ExpenseRecordItem(BaseModel):
@@ -338,6 +353,7 @@ class BatchMetadataResponse(BaseModel):
     unmatched_reversals: list[UnmatchedReversalItem] = Field(default_factory=list)
     skipped_procedures: list[SkippedProcedureItem] = Field(default_factory=list)
     audit_params: dict[str, Any] = Field(default_factory=dict)
+    whitelist_exempt_count: int = 0
 
 
 class DeleteBatchResponse(BaseModel):
@@ -360,6 +376,8 @@ class ReauditBatchRequest(BaseModel):
     min_group_size: int = 5
     split_threshold: str = "5000"
     exempt_travel_weekend: bool = False
+    enable_near_threshold: bool = True
+    near_threshold_min_count: int = 2
 
 
 class ReauditBatchResponse(BaseModel):
@@ -369,3 +387,101 @@ class ReauditBatchResponse(BaseModel):
     alert_count: int
     alerts: list[AlertItem]
     audit_params: dict[str, Any] = Field(default_factory=dict)
+    whitelist_exempt_count: int = 0
+
+
+class ReportModeOption(BaseModel):
+    key: str
+    label: str
+    available: bool
+    description: str
+
+
+class ReportCapabilitiesResponse(BaseModel):
+    default_mode: str
+    offline_available: bool
+    cloud_masked_available: bool
+    local_llm_available: bool
+    modes: list[ReportModeOption]
+
+
+class CategoryThresholdItem(BaseModel):
+    category: str
+    threshold_cents: int
+    threshold: str
+    updated_at: str
+
+
+class CategoryThresholdUpsertRequest(BaseModel):
+    category: str
+    threshold: str
+
+
+class CategoryThresholdsResponse(BaseModel):
+    items: list[CategoryThresholdItem]
+
+
+class VendorWhitelistItem(BaseModel):
+    id: int
+    vendor_name: str
+    normalized_vendor: str
+    reason: str = ""
+    added_by: str = ""
+    created_at: str
+
+
+class VendorWhitelistCreateRequest(BaseModel):
+    vendor_name: str
+    reason: str = ""
+    added_by: str = ""
+
+
+class VendorWhitelistResponse(BaseModel):
+    items: list[VendorWhitelistItem]
+
+
+class CustomKeywordItem(BaseModel):
+    id: int
+    keyword: str
+    risk_level: str
+    note: str = ""
+    created_at: str
+
+
+class CustomKeywordCreateRequest(BaseModel):
+    keyword: str
+    risk_level: Literal["中风险", "高风险"] = "中风险"
+    note: str = ""
+
+
+class CustomKeywordsResponse(BaseModel):
+    items: list[CustomKeywordItem]
+
+
+class InquiryDepartmentItem(BaseModel):
+    department: str
+    voucher_count: int
+    total_amount: str
+    high_risk_count: int
+
+
+class InquiryDepartmentsResponse(BaseModel):
+    batch_id: int
+    departments: list[InquiryDepartmentItem]
+
+
+class ReviewLogItem(BaseModel):
+    id: int
+    alert_id: int | None
+    batch_id: int
+    voucher_id: str
+    old_status: str
+    new_status: str
+    reviewer: str
+    comment: str
+    created_at: str
+
+
+class AlertReviewLogsResponse(BaseModel):
+    alert_id: int
+    logs: list[ReviewLogItem]
